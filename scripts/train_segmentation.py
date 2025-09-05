@@ -296,6 +296,7 @@ def create_model_and_optimizer(config: Dict[str, Any], args, device):
 def create_dataloaders(config: Dict[str, Any], args):
     """Create training and validation data loaders"""
     dataset_config = config.get('dataset', {})
+    model_config = config.get('model', {})
     
     # Update dataset config with command line arguments
     dataset_path = Path(args.dataset_path)
@@ -308,6 +309,13 @@ def create_dataloaders(config: Dict[str, Any], args):
         'num_workers': args.num_workers,
         'distributed': args.distributed
     })
+
+    # Ensure dataset receives the correct number of object classes from config.
+    # Model num_classes typically includes background. Dataset expects object classes only.
+    model_num_classes = model_config.get('num_classes')
+    if isinstance(model_num_classes, int) and model_num_classes > 0:
+        dataset_object_classes = max(model_num_classes - 1, 1)
+        dataset_config.setdefault('num_classes', dataset_object_classes)
     
     logger.info(f"Creating data loaders from: {dataset_path}")
     

@@ -38,7 +38,7 @@ class MVTecD2SDataset(Dataset):
     MVTec-D2S Dataset for semantic segmentation
     
     This dataset loader handles the MVTec-D2S (Densely Segmented Supermarket)
-    dataset with 62 product classes and polygon annotations.
+    dataset with 60 product classes and polygon annotations.
     
     Args:
         data_root: Root directory of MVTec-D2S dataset
@@ -62,7 +62,7 @@ class MVTecD2SDataset(Dataset):
                  data_root: str,
                  split: str = 'train',
                  image_size: Tuple[int, int] = (640, 640),
-                 num_classes: int = 62,
+                 num_classes: int = 60,
                  transforms: Optional[A.Compose] = None,
                  return_polygons: bool = False,
                  min_area: int = 100):
@@ -461,6 +461,60 @@ def create_mvtec_dataloader(data_root: str,
     )
     
     return dataloader
+
+
+def create_mvtec_dataloaders(
+    dataset_path: str,
+    batch_size: int = 8,
+    num_workers: int = 4,
+    image_size: Tuple[int, int] = (640, 640),
+    distributed: bool = False,
+    pin_memory: bool = True,
+    train_split: str = 'train',
+    val_split: str = 'val',
+    **dataset_kwargs
+):
+    """Create train and validation dataloaders for MVTec-D2S.
+
+    Args:
+        dataset_path: Root path to dataset (expects COCO-style structure)
+        batch_size: Train batch size
+        num_workers: Dataloader workers
+        image_size: (H, W)
+        distributed: If true, shuffling handled by sampler externally
+        pin_memory: Pin memory for speed
+        train_split: Name of train split directory
+        val_split: Name of val split directory
+        **dataset_kwargs: Forwarded to dataset
+
+    Returns:
+        (train_loader, val_loader)
+    """
+    # Train loader
+    train_loader = create_mvtec_dataloader(
+        data_root=dataset_path,
+        split=train_split,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        image_size=image_size,
+        shuffle=not distributed,
+        pin_memory=pin_memory,
+        **dataset_kwargs
+    )
+
+    # Val loader
+    val_loader = create_mvtec_dataloader(
+        data_root=dataset_path,
+        split=val_split,
+        batch_size=dataset_kwargs.get('val_batch_size', batch_size),
+        num_workers=num_workers,
+        image_size=image_size,
+        shuffle=False,
+        pin_memory=pin_memory,
+        **{k: v for k, v in dataset_kwargs.items() if k != 'val_batch_size'}
+    )
+
+    return train_loader, val_loader
 
 
 # Test and validation code

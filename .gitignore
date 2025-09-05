@@ -1,3 +1,5 @@
 dataset/
 .DS_Store
 venv/
+tests/outputs/
+__pycache__/

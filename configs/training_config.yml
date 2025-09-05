@@ -5,7 +5,7 @@
 # 🎯 Model Configuration - Pure Linear Probing
 model:
   type: "pure_linear_probing"        # 🔥 使用Pure Linear Probing模型
-  num_classes: 62                    # MVTec-D2S classes
+  num_classes: 61                    # 背景+60 类（D2S为60个物体类）
   
   # DINOv3 永久冻结backbone配置
   backbone:
@@ -29,7 +29,7 @@ model:
     type: "upernet"
     in_channels: [256, 256, 256, 256]
     channels: 512
-    num_classes: 62
+    num_classes: 61
     dropout_ratio: 0.15              # 增加dropout防止过拟合
     use_auxiliary_head: false        # 简化架构
 

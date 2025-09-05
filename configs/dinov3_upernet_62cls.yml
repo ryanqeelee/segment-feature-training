@@ -29,7 +29,7 @@ model:
     pool_scales: [1, 2, 3, 6]  # Pyramid pooling scales
     channels: 512
     dropout_ratio: 0.1
-    num_classes: 62  # MVTec-D2S classes
+    num_classes: 61  # 背景+60 类（D2S为60个物体类）
     norm_cfg:
       type: "SyncBN"
       requires_grad: true
