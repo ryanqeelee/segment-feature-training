@@ -3,3 +3,4 @@ dataset/
 venv/
 tests/outputs/
 __pycache__/
+logs/

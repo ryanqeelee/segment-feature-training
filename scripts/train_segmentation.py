@@ -34,6 +34,9 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data.distributed import DistributedSampler
 import yaml
 
+# Disable Albumentations version check to avoid network calls
+os.environ["ALBUMENTATIONS_DISABLE_VERSION_CHECK"] = "1"
+
 # Add src to Python path
 script_dir = Path(__file__).parent
 project_root = script_dir.parent
@@ -70,9 +73,9 @@ def parse_arguments():
     parser.add_argument(
         '--model-type',
         type=str,
-        default='training',
-        choices=['training', 'production', 'lightweight'],
-        help='Model configuration type'
+        default='pure_linear_probing',
+        choices=['training', 'production', 'lightweight', 'pure_linear_probing', 'legacy'],
+        help='Model configuration type (overrides config if provided)'
     )
     
     # Dataset arguments
@@ -173,10 +176,19 @@ def parse_arguments():
         action='store_true',
         help='Enable training profiling'
     )
+    # Dry-run defaults to False; enable with --dry-run if you only want setup check
     parser.add_argument(
         '--dry-run',
+        dest='dry_run',
         action='store_true',
-        help='Run setup without actual training'
+        default=False,
+        help='Run setup without actual training (default: disabled)'
+    )
+    parser.add_argument(
+        '--no-dry-run',
+        dest='dry_run',
+        action='store_false',
+        help='Disable dry-run to start training'
     )
     
     # Other options

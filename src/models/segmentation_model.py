@@ -27,7 +27,7 @@ from .dinov3_backbone import DINOv3ViTB16Backbone, create_dinov3_backbone
 from .dinov3_frozen_backbone import DINOv3FrozenBackbone
 from .fpn import FeaturePyramidNetwork, create_fpn
 from .upernet import UPerNetHead, create_upernet_head
-from ..utils.feature_cache import create_cached_dinov3_backbone, get_cache_manager
+from utils.feature_cache import create_cached_dinov3_backbone, get_cache_manager
 
 logger = logging.getLogger(__name__)
 

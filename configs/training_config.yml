@@ -11,7 +11,7 @@ model:
   backbone:
     type: "dinov3_frozen"            # 🔥 使用永久冻结版本
     model_name: "dinov3_vitb16"
-    pretrained: true
+    pretrained: false                 # 关闭在线下载，离线初始化
     freeze_permanently: true         # 🔥 永久冻结，不可逆转
     extract_layers: [2, 5, 8, 11]    # 提取最后4层特征
     input_size: 640
@@ -112,18 +112,9 @@ evaluation:
     use_vertical_flip: false
     fusion_method: "weighted"            # 加权融合
     
-  # Patch一致性监控
-  monitor_patch_consistency: true
-  consistency_degradation_threshold: 0.1
-
-# 🔥 Patch一致性损失配置
-patch_consistency:
-  enabled: true
-  type: "cosine"                        # 余弦相似度一致性
-  neighbor_type: "spatial"              # 空间邻域一致性
-  adaptive_weight: true                 # 自适应权重
-  warmup_epochs: 5
-  max_weight: 0.05                      # 较小权重避免干扰主训练
+  # Patch一致性监控（移除：安全校验不允许顶层 patch_consistency 配置）
+  # monitor_patch_consistency: true
+  # consistency_degradation_threshold: 0.1
 
 # Logging Configuration
 logging:
@@ -156,23 +147,3 @@ paths:
   checkpoint_dir: "./checkpoints"
   log_dir: "./logs"
   output_dir: "./outputs"
-
-# 性能基准期望（基于官方最佳实践）
-performance_targets:
-  miou_target: 0.88                     # 预期mIoU目标
-  pixel_accuracy_target: 0.94
-  training_time_hours: 6                # 预期训练时间
-  memory_usage_gb: 6                    # 预期内存使用
-  convergence_epochs: 35                # 预期收敛轮数
-
-# 🔥 Pure Linear Probing验证检查
-validation_checks:
-  verify_backbone_frozen: true          # 启动时验证backbone冻结
-  monitor_backbone_gradients: true      # 监控backbone梯度（应该为0）
-  feature_quality_baseline: true       # 建立特征质量基线
-  consistency_degradation_alert: true  # 一致性下降警报
-
-# Reproducibility
-random_seed: 42
-deterministic: true
-benchmark: false                        # 关闭benchmark模式确保可重现

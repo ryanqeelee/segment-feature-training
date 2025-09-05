@@ -17,6 +17,7 @@ Key Features:
 """
 
 import torch
+import os as _os
 from torch.utils.data import Dataset, DataLoader
 import cv2
 import numpy as np
@@ -25,6 +26,9 @@ from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Union, Any
 import logging
 from PIL import Image
+
+# Disable Albumentations online version check to avoid noisy warnings
+_os.environ.setdefault("ALBUMENTATIONS_DISABLE_VERSION_CHECK", "1")
 import albumentations as A
 from albumentations.pytorch import ToTensorV2
 import pycocotools.mask as maskUtils
@@ -490,6 +494,12 @@ def create_mvtec_dataloaders(
     Returns:
         (train_loader, val_loader)
     """
+    # Sanitize dataset kwargs (remove loader-only keys)
+    sanitized_kwargs = {k: v for k, v in dataset_kwargs.items() if k not in {
+        'val_batch_size', 'batch_size', 'num_workers', 'distributed', 'dataset_path',
+        'shuffle', 'pin_memory'
+    }}
+
     # Train loader
     train_loader = create_mvtec_dataloader(
         data_root=dataset_path,
@@ -499,7 +509,7 @@ def create_mvtec_dataloaders(
         image_size=image_size,
         shuffle=not distributed,
         pin_memory=pin_memory,
-        **dataset_kwargs
+        **sanitized_kwargs
     )
 
     # Val loader
@@ -511,7 +521,7 @@ def create_mvtec_dataloaders(
         image_size=image_size,
         shuffle=False,
         pin_memory=pin_memory,
-        **{k: v for k, v in dataset_kwargs.items() if k != 'val_batch_size'}
+        **sanitized_kwargs
     )
 
     return train_loader, val_loader

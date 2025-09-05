@@ -33,13 +33,13 @@ from collections import defaultdict
 import warnings
 from tqdm import tqdm
 
-from ..models.segmentation_model import DINOv3SegmentationModel
+from models.segmentation_model import DINOv3SegmentationModel
 from .loss_functions import CombinedSegmentationLoss, create_segmentation_loss
 from .metrics import SegmentationMetrics, create_metrics
-from ..utils.checkpoint_utils import CheckpointManager
-from ..utils.logging_utils import setup_training_logger, MetricsLogger
-from ..utils.security import SecureCheckpointLoader, SecurityError
-from ..utils.feature_cache import get_cache_manager
+from utils.checkpoint_utils import CheckpointManager
+from utils.logging_utils import setup_training_logger, MetricsLogger
+from utils.security import SecureCheckpointLoader, SecurityError
+from utils.feature_cache import get_cache_manager
 
 logger = logging.getLogger(__name__)
 
@@ -783,7 +783,7 @@ class TrainingUtils:
 
 if __name__ == "__main__":
     # Example usage and testing
-    from ..models.segmentation_model import create_segmentation_model
+    from models.segmentation_model import create_segmentation_model
     
     print("Testing Training Controller")
     
