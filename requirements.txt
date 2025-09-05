@@ -1,0 +1,51 @@
+# DINOv3 + UPerNet+FPN 训练框架依赖清单
+# PyTorch 生态系统
+torch>=2.0.0
+torchvision>=0.15.0
+torchaudio>=2.0.0
+
+# Transformers 生态 (DINOv3)
+transformers>=4.30.0
+accelerate>=0.20.0
+safetensors>=0.3.0
+
+# 计算机视觉
+opencv-python>=4.8.0
+Pillow>=9.5.0
+albumentations>=1.3.0
+
+# 科学计算
+numpy>=1.24.0
+scipy>=1.10.0
+
+# 配置管理
+pyyaml>=6.0
+omegaconf>=2.3.0
+
+# 可视化和监控
+matplotlib>=3.7.0
+seaborn>=0.12.0
+tensorboard>=2.13.0
+wandb>=0.15.0
+
+# 图像处理和标注
+scikit-image>=0.20.0
+shapely>=2.0.0  # 多边形处理
+
+# 模型导出
+onnx>=1.14.0
+onnxruntime>=1.15.0
+
+# 分割专用库 (可选)
+segmentation-models-pytorch>=0.3.0
+
+# 评估指标
+sklearn>=1.3.0
+
+# 进度条和工具
+tqdm>=4.65.0
+rich>=13.0.0
+
+# Jupyter支持 (可选)
+jupyter>=1.0.0
+ipywidgets>=8.0.0

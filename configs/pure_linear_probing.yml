@@ -1,0 +1,249 @@
+# Pure Linear Probing Configuration - 方案B激进改进
+# 完全按照DINOv3官方最佳实践的激进配置
+
+# 实验信息
+experiment:
+  name: "pure_linear_probing_aggressive"
+  description: "方案B激进改进 - 完全冻结DINOv3的Pure Linear Probing"
+  version: "v2.0"
+  tags: ["dinov3", "pure_linear_probing", "aggressive", "best_practices"]
+
+# 模型配置
+model:
+  type: "pure_linear_probing"           # 🔥 新的模型类型
+  num_classes: 62
+  
+  # DINOv3 冻结backbone配置
+  backbone:
+    type: "dinov3_frozen"               # 🔥 使用冻结版本
+    model_name: "dinov3_vitb16"
+    pretrained: true
+    freeze_permanently: true            # 🔥 永久冻结，不可逆转
+    extract_layers: [2, 5, 8, 11]       # 提取最后4层特征
+    input_size: 640
+    cache_features: true                # 启用特征缓存提升效率
+    
+  # FPN配置（保持不变，已经很好）
+  neck:
+    type: "fpn"
+    in_channels: [768, 768, 768, 768]
+    out_channels: 256
+    num_levels: 4
+    
+  # UPerNet配置（只有这部分参与训练）
+  head:
+    type: "upernet"
+    in_channels: [256, 256, 256, 256]
+    channels: 512
+    num_classes: 62
+    dropout_ratio: 0.15                 # 增加dropout防止过拟合
+    use_auxiliary_head: false           # 简化架构
+    
+# 数据配置
+dataset:
+  dataset_path: "./dataset/mvtec-d2s"
+  batch_size: 12                        # 🔥 增加批大小（backbone冻结内存更少）
+  val_batch_size: 16
+  num_workers: 6
+  pin_memory: true
+  
+  # 图像配置
+  image_size: [640, 640]
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+    
+  # 数据增强配置
+  augmentation:
+    # 基础增强
+    geometric_prob: 0.7                 # 增加几何增强概率
+    photometric_prob: 0.4
+    
+    # 多尺度训练
+    multi_scale_training: true          # 🔥 启用多尺度训练
+    scale_range: [0.8, 1.2]
+    crop_size: 640
+    
+    # 高级增强
+    mixup_prob: 0.2                     # 启用mixup
+    cutmix_prob: 0.2                    # 启用cutmix
+    mosaic_prob: 0.0                    # 关闭mosaic（可能破坏patch一致性）
+
+# 训练配置 - Pure Linear Probing特化
+training:
+  # 基础参数
+  epochs: 60                            # 🔥 减少总轮数（更高效）
+  learning_rate: 3e-4                   # 🔥 提高学习率（只训练头部）
+  weight_decay: 0.01                    # 减少权重衰减
+  batch_size: 12
+  
+  # 训练策略
+  training_strategy: "pure_linear_probing"
+  backbone_frozen: true                 # 🔥 强制冻结标记
+  
+  # 优化器配置
+  optimizer:
+    type: "adamw"
+    betas: [0.9, 0.999]
+    eps: 1e-8
+    
+  # 学习率调度
+  scheduler:
+    type: "cosine"
+    warmup_epochs: 3                    # 减少预热轮数
+    min_lr: 1e-6
+    
+  # 梯度配置
+  gradient_accumulation_steps: 2        # 减少累积步数（批大小已增加）
+  max_grad_norm: 0.5                    # 更严格的梯度裁剪
+  
+  # 🔥 优化的损失函数权重
+  loss_weights:
+    crossentropy: 1.0                   # 主损失
+    dice: 0.1                          # 🔥 大幅降低dice权重
+    focal: 0.0                         # 🔥 完全移除focal loss
+    consistency: 0.05                   # 🔥 添加patch一致性损失
+    
+  # 混合精度优化
+  use_mixed_precision: true
+  gradient_checkpointing: false         # 🔥 冻结backbone后不需要
+  
+  # 验证和保存
+  validate_every_epochs: 1
+  save_every_epochs: 3                  # 更频繁保存（训练更快）
+  early_stopping_patience: 12          # 减少早停耐心
+  monitor_metric: "miou"
+
+# 🔥 多尺度测试和TTA配置
+evaluation:
+  # 基础评估
+  metrics: ["miou", "pixel_accuracy", "boundary_f1", "iou_per_class"]
+  
+  # 多尺度测试
+  multi_scale_testing: true
+  test_scales: [0.8, 0.9, 1.0, 1.1, 1.2]  # 🔥 5尺度测试
+  
+  # 测试时增强 (TTA)
+  test_time_augmentation: true
+  tta_config:
+    use_horizontal_flip: true
+    use_vertical_flip: false
+    fusion_method: "weighted"            # 加权融合
+    
+  # Patch一致性监控
+  monitor_patch_consistency: true
+  consistency_degradation_threshold: 0.1
+
+# 🔥 Patch一致性损失配置
+patch_consistency:
+  enabled: true
+  type: "cosine"                        # 余弦相似度一致性
+  neighbor_type: "spatial"              # 空间邻域一致性
+  adaptive_weight: true                 # 自适应权重
+  warmup_epochs: 5
+  max_weight: 0.05                      # 较小权重避免干扰主训练
+
+# 日志和监控
+logging:
+  log_level: "INFO"
+  log_dir: "./logs"
+  tensorboard_dir: "./runs"
+  
+  # 增强的可视化
+  save_visualizations: true
+  visualization_samples: 15             # 更多可视化样本
+  
+  # 特征质量监控
+  feature_quality_monitoring: true
+  patch_consistency_tracking: true
+  degradation_alerts: true
+
+# 硬件配置
+hardware:
+  device: "auto"
+  num_gpus: 1
+  mixed_precision: true
+  
+  # 内存优化（backbone冻结后更高效）
+  memory_efficient: true
+  pin_memory: true
+  non_blocking: true
+
+# 路径配置
+paths:
+  checkpoint_dir: "./checkpoints/pure_linear_probing"
+  log_dir: "./logs/pure_linear_probing"
+  output_dir: "./outputs/pure_linear_probing"
+  
+# 性能基准期望
+performance_targets:
+  # 🔥 基于官方最佳实践的更高期望
+  miou_target: 0.90                     # 期望显著提升
+  pixel_accuracy_target: 0.95
+  training_time_hours: 4                # 预期大幅缩短
+  memory_usage_gb: 4                    # 预期显著降低
+  convergence_epochs: 30                # 预期更快收敛
+  
+# 🔥 对比实验配置
+comparative_study:
+  enabled: true
+  baseline_methods: 
+    - "progressive_finetuning"          # 我们原来的方法
+    - "end_to_end_training"             # 端到端训练
+  
+  evaluation_metrics:
+    - "final_miou"
+    - "training_time"  
+    - "memory_usage"
+    - "convergence_speed"
+    - "feature_quality_retention"
+
+# 高级特性
+advanced_features:
+  # 自适应尺度选择
+  adaptive_scale_selection: true
+  complexity_threshold: 0.5
+  
+  # 特征缓存优化
+  feature_caching: true
+  cache_strategy: "lru"                 # LRU缓存策略
+  max_cache_size: 1000
+  
+  # 早停优化
+  advanced_early_stopping: true
+  patience_scheduler: "adaptive"        # 自适应耐心调整
+  
+  # 模型蒸馏准备
+  distillation_ready: true
+  teacher_model_path: null              # 可选的教师模型路径
+
+# 可重现性
+random_seed: 42
+deterministic: true
+benchmark: false                        # 关闭benchmark模式确保可重现
+
+# 🔥 Pure Linear Probing验证检查
+validation_checks:
+  verify_backbone_frozen: true          # 启动时验证backbone冻结
+  monitor_backbone_gradients: true      # 监控backbone梯度（应该为0）
+  feature_quality_baseline: true       # 建立特征质量基线
+  consistency_degradation_alert: true  # 一致性下降警报
+
+# 部署准备
+deployment:
+  model_export_format: ["pytorch", "onnx"]
+  optimization_level: "O2"              # TensorRT优化级别
+  quantization_ready: true
+  
+# 实验跟踪
+experiment_tracking:
+  use_wandb: false
+  use_tensorboard: true
+  save_model_checkpoints: true
+  
+# 🎯 成功标准
+success_criteria:
+  min_miou: 0.88                        # 最低mIoU要求
+  max_training_hours: 6                 # 最大训练时间
+  max_memory_gb: 5                      # 最大内存使用
+  feature_quality_retention: 0.95       # 特征质量保留率

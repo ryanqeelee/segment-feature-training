@@ -1,0 +1,535 @@
+"""
+Pure Linear Probing Trainer for DINOv3
+
+专门实现方案B激进改进的训练器：
+- 完全冻结DINOv3 backbone
+- 只优化分割头部分
+- 高效内存使用
+- 多尺度测试支持
+- Patch一致性监控
+"""
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader
+from torch.cuda.amp import GradScaler, autocast
+import time
+import logging
+from typing import Dict, List, Optional, Any, Union
+from pathlib import Path
+import numpy as np
+import json
+from dataclasses import dataclass
+
+from .metrics import SegmentationMetrics
+from .loss_functions import create_segmentation_loss
+from ..utils.checkpoint_utils import CheckpointManager
+from ..utils.logging_utils import MetricsLogger, TrainingProgressTracker
+from ..utils.security import SecureCheckpointLoader, SecurityError
+
+
+@dataclass
+class LinearProbingConfig:
+    """Linear Probing训练配置"""
+    # 基础训练参数
+    epochs: int = 80
+    learning_rate: float = 2e-4
+    weight_decay: float = 0.01
+    batch_size: int = 8
+    
+    # 优化策略
+    optimizer_type: str = "adamw"
+    scheduler_type: str = "cosine"
+    warmup_epochs: int = 5
+    min_lr: float = 1e-6
+    
+    # 损失函数权重
+    ce_weight: float = 1.0
+    dice_weight: float = 0.1  # 降低Dice权重
+    focal_weight: float = 0.0  # 完全移除Focal Loss
+    consistency_weight: float = 0.0  # Patch一致性损失权重
+    
+    # 训练策略
+    use_mixed_precision: bool = True
+    gradient_accumulation_steps: int = 4
+    max_grad_norm: float = 1.0
+    
+    # 验证和保存
+    validate_every_epochs: int = 1
+    save_every_epochs: int = 5
+    early_stopping_patience: int = 15
+    monitor_metric: str = "miou"
+    
+    # 多尺度测试
+    multi_scale_testing: bool = True
+    test_scales: List[float] = None
+    
+    # 路径配置
+    checkpoint_dir: str = "./checkpoints"
+    log_dir: str = "./logs"
+    
+    def __post_init__(self):
+        if self.test_scales is None:
+            self.test_scales = [0.9, 1.0, 1.1]
+
+
+class LinearProbingTrainer:
+    """
+    Pure Linear Probing Trainer
+    
+    核心原则：
+    1. DINOv3 backbone永远冻结
+    2. 只优化分割头参数
+    3. 高效内存使用
+    4. 稳定训练过程
+    """
+    
+    def __init__(
+        self,
+        model: nn.Module,
+        config: LinearProbingConfig,
+        device: torch.device = None
+    ):
+        self.model = model
+        self.config = config
+        self.device = device or torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        # 验证模型backbone是否冻结
+        self._verify_backbone_frozen()
+        
+        # 初始化训练组件
+        self._setup_optimizer()
+        self._setup_scheduler()
+        self._setup_loss_function()
+        self._setup_metrics()
+        self._setup_logging()
+        self._setup_checkpoint_manager()
+        
+        # 训练状态
+        self.current_epoch = 0
+        self.global_step = 0
+        self.best_metric = 0.0
+        self.training_history = []
+        
+        # 混合精度
+        if self.config.use_mixed_precision:
+            self.scaler = GradScaler()
+        
+        self.logger = logging.getLogger(__name__)
+        
+    def _verify_backbone_frozen(self):
+        """验证backbone确实被冻结"""
+        backbone_trainable = 0
+        head_trainable = 0
+        
+        # 检查backbone参数
+        if hasattr(self.model, 'backbone'):
+            for param in self.model.backbone.parameters():
+                if param.requires_grad:
+                    backbone_trainable += param.numel()
+        
+        # 检查分割头参数  
+        if hasattr(self.model, 'neck') or hasattr(self.model, 'head'):
+            for name, module in self.model.named_children():
+                if name != 'backbone':
+                    for param in module.parameters():
+                        if param.requires_grad:
+                            head_trainable += param.numel()
+        
+        if backbone_trainable > 0:
+            raise RuntimeError(
+                f"❌ Backbone has {backbone_trainable} trainable parameters! "
+                f"Pure Linear Probing requires frozen backbone."
+            )
+        
+        self.logger.info(f"✅ Backbone verification passed:")
+        self.logger.info(f"   - Backbone parameters: FROZEN")
+        self.logger.info(f"   - Segmentation head parameters: {head_trainable:,} (trainable)")
+        
+    def _setup_optimizer(self):
+        """设置优化器，只优化分割头参数"""
+        # 只收集需要梯度的参数（即分割头参数）
+        trainable_params = []
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                trainable_params.append(param)
+        
+        if not trainable_params:
+            raise RuntimeError("No trainable parameters found!")
+        
+        if self.config.optimizer_type.lower() == "adamw":
+            self.optimizer = optim.AdamW(
+                trainable_params,
+                lr=self.config.learning_rate,
+                weight_decay=self.config.weight_decay,
+                betas=(0.9, 0.999)
+            )
+        elif self.config.optimizer_type.lower() == "adam":
+            self.optimizer = optim.Adam(
+                trainable_params,
+                lr=self.config.learning_rate,
+                weight_decay=self.config.weight_decay
+            )
+        else:
+            raise ValueError(f"Unsupported optimizer: {self.config.optimizer_type}")
+        
+        self.logger.info(f"✅ Optimizer configured: {self.config.optimizer_type}")
+        self.logger.info(f"   - Learning rate: {self.config.learning_rate}")
+        self.logger.info(f"   - Trainable parameters: {len(trainable_params):,}")
+        
+    def _setup_scheduler(self):
+        """设置学习率调度器"""
+        if self.config.scheduler_type.lower() == "cosine":
+            from torch.optim.lr_scheduler import CosineAnnealingLR
+            self.scheduler = CosineAnnealingLR(
+                self.optimizer,
+                T_max=self.config.epochs,
+                eta_min=self.config.min_lr
+            )
+        elif self.config.scheduler_type.lower() == "step":
+            from torch.optim.lr_scheduler import StepLR
+            self.scheduler = StepLR(
+                self.optimizer,
+                step_size=self.config.epochs // 3,
+                gamma=0.1
+            )
+        else:
+            self.scheduler = None
+            
+    def _setup_loss_function(self):
+        """设置损失函数"""
+        self.criterion = create_segmentation_loss(
+            loss_type="combined",
+            ce_weight=self.config.ce_weight,
+            dice_weight=self.config.dice_weight,
+            focal_weight=self.config.focal_weight,
+            num_classes=self.model.num_classes if hasattr(self.model, 'num_classes') else 62
+        )
+        
+        self.logger.info(f"✅ Loss function configured:")
+        self.logger.info(f"   - CrossEntropy weight: {self.config.ce_weight}")
+        self.logger.info(f"   - Dice weight: {self.config.dice_weight}")
+        self.logger.info(f"   - Focal weight: {self.config.focal_weight}")
+        
+    def _setup_metrics(self):
+        """设置评估指标"""
+        num_classes = getattr(self.model, 'num_classes', 62)
+        self.metrics = SegmentationMetrics(
+            num_classes=num_classes,
+            ignore_index=-1
+        )
+        
+    def _setup_logging(self):
+        """设置日志记录"""
+        self.metrics_logger = MetricsLogger(
+            log_dir=self.config.log_dir,
+            experiment_name=f"linear_probing_{int(time.time())}",
+            use_tensorboard=True,
+            save_json=True
+        )
+        
+    def _setup_checkpoint_manager(self):
+        """设置检查点管理器"""
+        self.checkpoint_manager = CheckpointManager(
+            save_dir=self.config.checkpoint_dir,
+            keep_best=5,
+            monitor_metric=self.config.monitor_metric
+        )
+        
+    def train_epoch(self, train_loader: DataLoader) -> Dict[str, float]:
+        """训练一个epoch"""
+        self.model.train()
+        epoch_metrics = {}
+        total_loss = 0.0
+        num_batches = len(train_loader)
+        
+        # 重置指标
+        self.metrics.reset()
+        
+        for batch_idx, batch in enumerate(train_loader):
+            # 获取数据
+            images = batch['image'].to(self.device)
+            targets = batch['mask'].to(self.device)
+            
+            # 前向传播
+            if self.config.use_mixed_precision:
+                with autocast():
+                    outputs = self.model(images)
+                    loss = self.criterion(outputs, targets)
+                    loss = loss / self.config.gradient_accumulation_steps
+            else:
+                outputs = self.model(images)
+                loss = self.criterion(outputs, targets)
+                loss = loss / self.config.gradient_accumulation_steps
+            
+            # 反向传播
+            if self.config.use_mixed_precision:
+                self.scaler.scale(loss).backward()
+            else:
+                loss.backward()
+            
+            # 梯度累积
+            if (batch_idx + 1) % self.config.gradient_accumulation_steps == 0:
+                if self.config.use_mixed_precision:
+                    self.scaler.unscale_(self.optimizer)
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(), 
+                        self.config.max_grad_norm
+                    )
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(), 
+                        self.config.max_grad_norm
+                    )
+                    self.optimizer.step()
+                
+                self.optimizer.zero_grad()
+                self.global_step += 1
+            
+            # 更新指标
+            self.metrics.update(outputs.detach(), targets.detach())
+            total_loss += loss.item() * self.config.gradient_accumulation_steps
+            
+            # 记录训练进度
+            if batch_idx % 50 == 0:
+                self.logger.info(
+                    f"Epoch {self.current_epoch+1}/{self.config.epochs}, "
+                    f"Batch {batch_idx+1}/{num_batches}, "
+                    f"Loss: {loss.item():.4f}"
+                )
+        
+        # 计算epoch指标
+        final_metrics = self.metrics.compute()
+        epoch_metrics.update(final_metrics)
+        epoch_metrics['loss'] = total_loss / num_batches
+        
+        return epoch_metrics
+    
+    def validate_epoch(self, val_loader: DataLoader) -> Dict[str, float]:
+        """验证一个epoch"""
+        self.model.eval()
+        self.metrics.reset()
+        total_loss = 0.0
+        num_batches = len(val_loader)
+        
+        with torch.no_grad():
+            for batch_idx, batch in enumerate(val_loader):
+                images = batch['image'].to(self.device)
+                targets = batch['mask'].to(self.device)
+                
+                if self.config.use_mixed_precision:
+                    with autocast():
+                        outputs = self.model(images)
+                        loss = self.criterion(outputs, targets)
+                else:
+                    outputs = self.model(images)
+                    loss = self.criterion(outputs, targets)
+                
+                # 多尺度测试
+                if self.config.multi_scale_testing:
+                    outputs = self._multi_scale_inference(images)
+                
+                self.metrics.update(outputs, targets)
+                total_loss += loss.item()
+        
+        # 计算验证指标
+        val_metrics = self.metrics.compute()
+        val_metrics['loss'] = total_loss / num_batches
+        
+        return val_metrics
+    
+    def _multi_scale_inference(self, images: torch.Tensor) -> torch.Tensor:
+        """多尺度推理"""
+        original_size = images.shape[-2:]
+        predictions = []
+        
+        for scale in self.config.test_scales:
+            # 缩放图像
+            if scale != 1.0:
+                scaled_size = [int(original_size[0] * scale), int(original_size[1] * scale)]
+                scaled_images = torch.nn.functional.interpolate(
+                    images, size=scaled_size, mode='bilinear', align_corners=False
+                )
+            else:
+                scaled_images = images
+            
+            # 预测
+            with autocast() if self.config.use_mixed_precision else torch.no_grad():
+                pred = self.model(scaled_images)
+            
+            # 恢复到原始尺寸
+            if scale != 1.0:
+                pred = torch.nn.functional.interpolate(
+                    pred, size=original_size, mode='bilinear', align_corners=False
+                )
+            
+            predictions.append(pred)
+        
+        # 平均融合
+        return torch.stack(predictions).mean(dim=0)
+    
+    def train(
+        self, 
+        train_loader: DataLoader, 
+        val_loader: DataLoader,
+        resume_from: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """完整训练流程"""
+        
+        # 恢复训练
+        if resume_from:
+            self._load_checkpoint(resume_from)
+        
+        self.logger.info("🚀 Starting Pure Linear Probing Training")
+        self.logger.info(f"   - Epochs: {self.config.epochs}")
+        self.logger.info(f"   - Batch size: {self.config.batch_size}")
+        self.logger.info(f"   - Learning rate: {self.config.learning_rate}")
+        
+        # 训练进度跟踪
+        progress_tracker = TrainingProgressTracker(
+            total_epochs=self.config.epochs,
+            steps_per_epoch=len(train_loader)
+        )
+        
+        best_metric = 0.0
+        patience_counter = 0
+        
+        for epoch in range(self.current_epoch, self.config.epochs):
+            self.current_epoch = epoch
+            progress_tracker.start_epoch(epoch)
+            
+            # 训练阶段
+            train_metrics = self.train_epoch(train_loader)
+            
+            # 验证阶段
+            if epoch % self.config.validate_every_epochs == 0:
+                val_metrics = self.validate_epoch(val_loader)
+            else:
+                val_metrics = {}
+            
+            # 学习率调度
+            if self.scheduler:
+                self.scheduler.step()
+            
+            # 记录指标
+            epoch_log = {
+                'epoch': epoch + 1,
+                'train': train_metrics,
+                'val': val_metrics,
+                'lr': self.optimizer.param_groups[0]['lr']
+            }
+            
+            self.training_history.append(epoch_log)
+            
+            # 日志记录
+            for key, value in train_metrics.items():
+                self.metrics_logger.log_scalar(f'train/{key}', value, epoch)
+            
+            for key, value in val_metrics.items():
+                self.metrics_logger.log_scalar(f'val/{key}', value, epoch)
+                
+            self.metrics_logger.log_scalar('lr', epoch_log['lr'], epoch)
+            
+            # 打印进度
+            self.logger.info(f"\nEpoch {epoch+1}/{self.config.epochs} Summary:")
+            self.logger.info(f"  Train - Loss: {train_metrics.get('loss', 0):.4f}, mIoU: {train_metrics.get('miou', 0):.4f}")
+            if val_metrics:
+                self.logger.info(f"  Val   - Loss: {val_metrics.get('loss', 0):.4f}, mIoU: {val_metrics.get('miou', 0):.4f}")
+            
+            # 检查点保存
+            current_metric = val_metrics.get(self.config.monitor_metric, train_metrics.get(self.config.monitor_metric, 0))
+            
+            if current_metric > best_metric:
+                best_metric = current_metric
+                patience_counter = 0
+                is_best = True
+            else:
+                patience_counter += 1
+                is_best = False
+            
+            if epoch % self.config.save_every_epochs == 0 or is_best:
+                self.checkpoint_manager.save_checkpoint(
+                    model=self.model,
+                    optimizer=self.optimizer,
+                    scheduler=self.scheduler,
+                    epoch=epoch,
+                    metrics={'best_metric': best_metric},
+                    is_best=is_best
+                )
+            
+            # 早停检查
+            if patience_counter >= self.config.early_stopping_patience:
+                self.logger.info(f"Early stopping triggered after {self.config.early_stopping_patience} epochs without improvement")
+                break
+        
+        # 训练完成
+        self.logger.info("✅ Pure Linear Probing Training completed!")
+        self.logger.info(f"   - Best {self.config.monitor_metric}: {best_metric:.4f}")
+        
+        # 保存训练历史
+        history_path = Path(self.config.log_dir) / 'linear_probing_history.json'
+        with open(history_path, 'w') as f:
+            json.dump(self.training_history, f, indent=2, default=str)
+        
+        return {
+            'best_metric': best_metric,
+            'training_history': self.training_history,
+            'final_epoch': self.current_epoch + 1
+        }
+    
+    def _load_checkpoint(self, checkpoint_path: str):
+        """安全加载检查点"""
+        try:
+            # 🔥 SECURITY FIX: Use secure checkpoint loading
+            checkpoint = SecureCheckpointLoader.load_checkpoint(
+                checkpoint_path, 
+                device=self.device,
+                strict=True
+            )
+            
+            # Load model state
+            self.model.load_state_dict(checkpoint['model_state_dict'])
+            
+            # Load optimizer state with error handling
+            if 'optimizer_state_dict' in checkpoint and self.optimizer:
+                try:
+                    self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+                except Exception as e:
+                    self.logger.warning(f"Failed to restore optimizer state: {e}")
+            
+            # Load scheduler state with error handling
+            if self.scheduler and 'scheduler_state_dict' in checkpoint:
+                try:
+                    self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+                except Exception as e:
+                    self.logger.warning(f"Failed to restore scheduler state: {e}")
+            
+            # Restore training state
+            self.current_epoch = checkpoint.get('epoch', 0)
+            self.global_step = checkpoint.get('global_step', 0)
+            
+            self.logger.info(f"✅ Checkpoint loaded securely from {checkpoint_path}")
+            self.logger.info(f"   - Resume from epoch: {self.current_epoch + 1}")
+            
+        except (SecurityError, FileNotFoundError, RuntimeError) as e:
+            self.logger.error(f"Failed to load checkpoint securely: {e}")
+            raise RuntimeError(f"Checkpoint loading failed: {e}") from e
+
+
+def create_linear_probing_trainer(
+    model: nn.Module,
+    config_dict: Dict[str, Any]
+) -> LinearProbingTrainer:
+    """
+    创建Linear Probing训练器的工厂函数
+    """
+    # 转换配置字典为配置对象
+    config = LinearProbingConfig(**config_dict)
+    
+    # 创建训练器
+    trainer = LinearProbingTrainer(model, config)
+    
+    return trainer

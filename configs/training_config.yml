@@ -1,0 +1,178 @@
+# DINOv3 + UPerNet Pure Linear Probing Configuration (Default Best Practices)
+# 基于官方DINOv3最佳实践的Pure Linear Probing配置
+# Reference: Official DINOv3 paper and Facebook Research documentation
+
+# 🎯 Model Configuration - Pure Linear Probing
+model:
+  type: "pure_linear_probing"        # 🔥 使用Pure Linear Probing模型
+  num_classes: 62                    # MVTec-D2S classes
+  
+  # DINOv3 永久冻结backbone配置
+  backbone:
+    type: "dinov3_frozen"            # 🔥 使用永久冻结版本
+    model_name: "dinov3_vitb16"
+    pretrained: true
+    freeze_permanently: true         # 🔥 永久冻结，不可逆转
+    extract_layers: [2, 5, 8, 11]    # 提取最后4层特征
+    input_size: 640
+    cache_features: true             # 启用特征缓存提升效率
+    
+  # FPN配置（保持不变）
+  neck:
+    type: "fpn"
+    in_channels: [768, 768, 768, 768]
+    out_channels: 256
+    num_levels: 4
+    
+  # UPerNet配置（只有这部分参与训练）
+  head:
+    type: "upernet"
+    in_channels: [256, 256, 256, 256]
+    channels: 512
+    num_classes: 62
+    dropout_ratio: 0.15              # 增加dropout防止过拟合
+    use_auxiliary_head: false        # 简化架构
+
+# Dataset Configuration - 优化批大小
+dataset:
+  dataset_path: "./dataset/mvtec-d2s"
+  batch_size: 12                     # 🔥 增加批大小（backbone冻结内存更少）
+  val_batch_size: 16
+  num_workers: 6
+  distributed: false
+  image_size: [640, 640]
+  pin_memory: true
+  
+  # 数据增强配置
+  augmentation:
+    geometric_prob: 0.7              # 增加几何增强概率
+    photometric_prob: 0.4
+    multi_scale_training: true       # 🔥 启用多尺度训练
+    scale_range: [0.8, 1.2]
+    crop_size: 640
+    mixup_prob: 0.2                  # 启用mixup
+    cutmix_prob: 0.2                 # 启用cutmix
+
+# Training Configuration - Pure Linear Probing特化
+training:
+  epochs: 60                         # 🔥 减少总轮数（更高效）
+  learning_rate: 3e-4                # 🔥 提高学习率（只训练头部）
+  weight_decay: 0.01                 # 减少权重衰减
+  batch_size: 12
+  gradient_accumulation_steps: 2     # 减少累积步数（批大小已增加）
+  
+  # 训练策略
+  training_strategy: "pure_linear_probing"
+  backbone_frozen: true              # 🔥 强制冻结标记
+  
+  # Mixed precision training
+  use_mixed_precision: true
+  
+  # Gradient settings
+  gradient_checkpointing: false      # 🔥 冻结backbone后不需要
+  max_grad_norm: 0.5                 # 更严格的梯度裁剪
+  
+  # Early stopping - 更快收敛
+  early_stopping_patience: 12       # 减少早停耐心
+  monitor_metric: "miou"
+  
+  # Checkpointing
+  save_every_epochs: 3               # 更频繁保存（训练更快）
+  keep_best_checkpoints: 5
+  
+  # Validation
+  validate_every_epochs: 1
+  
+  # 🔥 优化的损失函数权重（基于官方最佳实践）
+  loss_weights:
+    crossentropy: 1.0                # 主损失
+    dice: 0.1                       # 🔥 大幅降低dice权重
+    focal: 0.0                      # 🔥 完全移除focal loss
+    consistency: 0.05               # 🔥 添加patch一致性损失
+  
+  # Scheduler - 针对Pure Linear Probing优化
+  scheduler:
+    type: "cosine"
+    warmup_epochs: 3                 # 减少预热轮数
+    min_lr: 1e-6
+
+# 🔬 多尺度测试和TTA配置
+evaluation:
+  # 基础评估
+  metrics: ["miou", "pixel_accuracy", "boundary_f1", "iou_per_class"]
+  
+  # 多尺度测试
+  multi_scale_testing: true
+  test_scales: [0.8, 0.9, 1.0, 1.1, 1.2]  # 🔥 5尺度测试
+  
+  # 测试时增强 (TTA)
+  test_time_augmentation: true
+  tta_config:
+    use_horizontal_flip: true
+    use_vertical_flip: false
+    fusion_method: "weighted"            # 加权融合
+    
+  # Patch一致性监控
+  monitor_patch_consistency: true
+  consistency_degradation_threshold: 0.1
+
+# 🔥 Patch一致性损失配置
+patch_consistency:
+  enabled: true
+  type: "cosine"                        # 余弦相似度一致性
+  neighbor_type: "spatial"              # 空间邻域一致性
+  adaptive_weight: true                 # 自适应权重
+  warmup_epochs: 5
+  max_weight: 0.05                      # 较小权重避免干扰主训练
+
+# Logging Configuration
+logging:
+  log_level: "INFO"
+  log_dir: "./logs"
+  tensorboard_dir: "./runs"
+  
+  # 增强的可视化
+  save_visualizations: true
+  visualization_samples: 15             # 更多可视化样本
+  
+  # 特征质量监控
+  feature_quality_monitoring: true
+  patch_consistency_tracking: true
+  degradation_alerts: true
+
+# Hardware Configuration
+hardware:
+  device: "auto"  # auto, cuda, cpu
+  num_gpus: 1
+  mixed_precision: true
+  
+  # 内存优化（backbone冻结后更高效）
+  memory_efficient: true
+  pin_memory: true
+  non_blocking: true
+  
+# Paths
+paths:
+  checkpoint_dir: "./checkpoints"
+  log_dir: "./logs"
+  output_dir: "./outputs"
+
+# 性能基准期望（基于官方最佳实践）
+performance_targets:
+  miou_target: 0.88                     # 预期mIoU目标
+  pixel_accuracy_target: 0.94
+  training_time_hours: 6                # 预期训练时间
+  memory_usage_gb: 6                    # 预期内存使用
+  convergence_epochs: 35                # 预期收敛轮数
+
+# 🔥 Pure Linear Probing验证检查
+validation_checks:
+  verify_backbone_frozen: true          # 启动时验证backbone冻结
+  monitor_backbone_gradients: true      # 监控backbone梯度（应该为0）
+  feature_quality_baseline: true       # 建立特征质量基线
+  consistency_degradation_alert: true  # 一致性下降警报
+
+# Reproducibility
+random_seed: 42
+deterministic: true
+benchmark: false                        # 关闭benchmark模式确保可重现
