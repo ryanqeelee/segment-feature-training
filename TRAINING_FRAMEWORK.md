@@ -10,7 +10,7 @@ Architecture: DINOv3-ViTB16 (frozen) → FPN → UPerNet → 62-class segmentati
 ```bash
 cd modelkit/training
 source venv/bin/activate
-python scripts/train_segmentation.py --config configs/training_config.yml
+python scripts/train_segmentation.py --config configs/training_config.yml --no-dry-run
 ```
 
 ## Core Components

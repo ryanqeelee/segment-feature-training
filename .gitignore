@@ -6,3 +6,5 @@ __pycache__/
 logs/
 models/facebook/
 checkpoints/
+nohup.out
+outputs/
