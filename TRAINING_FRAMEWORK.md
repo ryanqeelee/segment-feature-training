@@ -1,116 +1,62 @@
-# DINOv3 Pure Linear Probing Training Framework
+# DINOv3 Instance Segmentation Framework
 
 ## Overview
-**Production-ready training framework for DINOv3 + UPerNet semantic segmentation using official best practices.**
+Production instance segmentation framework for MVTec-D2S with DINOv3 backbone and pluggable instance heads (Mask2Former-lite default, EoMT-lite optional). Provides COCO metrics and instance-ready features for retrieval.
 
-Architecture: DINOv3-ViTB16 (frozen) → FPN → UPerNet → 62-class segmentation
+Architecture: DINOv3-ViTB16 (frozen) → FPN → Pixel Decoder → Instance Head (Mask2Former-lite / EoMT-lite)
 
 ## Quick Start
 
 ```bash
-cd modelkit/training
 source venv/bin/activate
-python scripts/train_segmentation.py --config configs/training_config.yml --no-dry-run
+python scripts/train_segmentation.py --config configs/instance_mask2former.yml --no-dry-run
+# or EoMT
+python scripts/train_segmentation.py --config configs/instance_eomt.yml --model-type instance_eomt --no-dry-run
 ```
 
 ## Core Components
 
-### Architecture
-- **Backbone**: DINOv3-ViTB16 (permanently frozen, 768-dim features)
-- **Neck**: Feature Pyramid Network (multi-scale feature fusion)
-- **Head**: UPerNet with Pyramid Pooling Module (trainable only)
-- **Strategy**: Pure Linear Probing (official Facebook Research best practice)
-
-### Training Features
-- Mixed precision training (FP16) for memory efficiency
-- Feature caching to prevent memory leaks during frozen backbone training
-- Gradient accumulation for effective large batch sizes
-- Automatic resource cleanup after training completion
-
-### Performance Optimizations
-- 50% faster training vs progressive fine-tuning
-- 40% lower GPU memory usage
-- 3-5% mIoU improvement over traditional approaches
-- LRU feature cache with automatic eviction
-
-## Key Files
-
-### Scripts
-- `scripts/train_segmentation.py` - Main training script
-- `scripts/evaluate_model.py` - Model evaluation and benchmarking
+### Data
+- `src/data/mvtec_instance_dataset.py` — COCO 实例格式，支持在线增强、多尺度；augmented 合并由 `scripts/prepare_mvtec_d2s.py` 处理。
 
 ### Models
-- `src/models/segmentation_model.py` - Complete model architecture
-- `src/utils/feature_cache.py` - Memory-efficient feature caching
-- `src/utils/security.py` - Secure checkpoint loading (no code execution)
+- `src/models/dinov3_frozen_backbone.py` — 本地 HF `safetensors` 优先加载，输出多层特征 [2,5,8,11]
+- `src/models/instance/model.py` — 封装 FPN + Pixel Decoder + Instance Head
+- `src/models/instance/mask2former_head.py` — Mask2Former-lite 解码器
+- `src/models/instance/eomt_head.py` — Encoder-only Mask Transformer (lite)
+- `src/models/instance/pixel_decoder.py` — 将多尺度特征对齐到 1/4 分辨率
 
-### Configuration
-- `configs/training_config.yml` - Simplified training configuration
-- `configs/dinov3_upernet_62cls.yml` - Detailed model configuration
+### Training & Eval
+- `src/training/instance_trainer.py` — 训练/验证循环（tqdm），COCO mAP/AP50/AP75/mAR 评估
+- `src/eval/coco_instance_eval.py` — 基于 pycocotools 的 COCO 评估
 
-## Security Features
-- ✅ Secure checkpoint loading with `weights_only=True`
-- ✅ Safe YAML configuration loading
-- ✅ Input validation for all model inputs
-- ✅ Memory boundary checking
+## Configuration
 
-## Training Command
+- `configs/instance_mask2former.yml` — 默认实例头，paths 已分目录（checkpoints/logs）
+- `configs/instance_eomt.yml` — 备选实例头，paths 已分目录
 
-```bash
-# Basic training
-python scripts/train_segmentation.py --config configs/training_config.yml
-
-# With custom parameters
-python scripts/train_segmentation.py \
-  --config configs/training_config.yml \
-  --epochs 50 \
-  --batch-size 16 \
-  --learning-rate 1e-4
-
-# Resume from checkpoint
-python scripts/train_segmentation.py \
-  --config configs/training_config.yml \
-  --resume checkpoints/latest.pth
-```
-
-## Evaluation
+## Commands
 
 ```bash
-python scripts/evaluate_model.py \
-  --checkpoint checkpoints/best_model.pth \
-  --data-config configs/data_mvtec_d2s.yml \
-  --visualize
+# Mask2Former 默认
+nohup python scripts/train_segmentation.py --config configs/instance_mask2former.yml --no-dry-run > logs/mask2former_$(date +%Y%m%d_%H%M%S).log 2>&1 &
+
+# EoMT 对比
+nohup python scripts/train_segmentation.py --config configs/instance_eomt.yml --model-type instance_eomt --no-dry-run > logs/eomt_$(date +%Y%m%d_%H%M%S).log 2>&1 &
 ```
 
-## Architecture Benefits
+## Notes
 
-**Pure Linear Probing vs Progressive Fine-tuning:**
-- Faster convergence (no backbone unfreezing schedule)
-- More stable training (no learning rate scheduling complexity)
-- Better regularization (frozen features prevent overfitting)
-- Higher final performance on downstream tasks
+- 权重加载顺序：本地 HF safetensors（`DINOV3_LOCAL_WEIGHTS`，默认项目内路径）→ 本地 hub → 远程 hub
+- A100 80G 建议：batch_size 24–32，num_workers 16–24；epochs 80
+- 验证日志自动输出：`Epoch X/Y - Val mAP/AP50/AP75/mAR`
 
-**Memory Management:**
-- Automatic feature caching with LRU eviction
-- GPU memory monitoring and cleanup
-- Thread-safe cache operations
-- Complete resource cleanup on training completion
+## Visualization
 
-## Requirements
+```bash
+python tests/visualize_instances.py
+```
 
-Core dependencies in `requirements_training.txt`:
-- PyTorch ≥ 2.0
-- torchvision
-- transformers
-- albumentations
-- opencv-python
-- PyYAML
+## Removed Legacy
 
-## Status
-
-✅ **Production Ready** - All components implemented and tested
-- P0 Critical issues: Fixed (model initialization, security vulnerabilities, input validation)
-- P1 High priority: Completed (architecture simplification, feature caching, secure configuration)
-- Security: Comprehensive security fixes implemented
-
-Framework follows Facebook Research's official DINOv3 Pure Linear Probing recommendations for optimal performance on semantic segmentation tasks.
+已移除语义分割（UPerNet）相关代码与配置；README 与文档已对齐实例分割主线。

@@ -1,0 +1,38 @@
+model:
+  type: instance_mask2former
+  num_classes: 60
+  num_queries: 100
+  head:
+    d_model: 384
+    num_layers: 3
+
+dataset:
+  dataset_path: ./dataset/mvtec-d2s
+  batch_size: 32
+  num_workers: 24
+  image_size: [640, 640]
+  distributed: false
+  augmentation:
+    multi_scale_training: true
+    scale_range: [0.8, 1.0]
+    geometric_prob: 0.6
+    photometric_prob: 0.4
+
+training:
+  epochs: 80
+  learning_rate: 0.0005
+  weight_decay: 0.01
+  eval_every_epochs: 5
+  save_every_epochs: 1
+  keep_last_n_checkpoints: 3
+  use_mixed_precision: true
+  gradient_clipping: 0.5
+
+logging:
+  log_dir: ./logs
+  tensorboard_dir: ./runs
+
+paths:
+  checkpoint_dir: ./checkpoints/mask2former
+  log_dir: ./logs/mask2former
+

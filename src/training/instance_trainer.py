@@ -1,0 +1,165 @@
+from __future__ import annotations
+
+import os
+import time
+from collections import defaultdict
+from typing import Dict, List, Optional, Any
+
+import torch
+import torch.nn as nn
+from torch.cuda.amp import autocast, GradScaler
+from tqdm import tqdm
+from torch.utils.data import DataLoader
+
+from eval.coco_instance_eval import evaluate_coco_instance
+from pycocotools.mask import encode as mask_encode
+import numpy as np
+
+
+class InstanceLoss(nn.Module):
+    def __init__(self, cls_weight: float = 1.0, dice_weight: float = 1.0, bce_weight: float = 1.0):
+        super().__init__()
+        self.cls_loss = nn.CrossEntropyLoss()
+        self.bce = nn.BCEWithLogitsLoss()
+        self.cls_weight = cls_weight
+        self.dice_weight = dice_weight
+        self.bce_weight = bce_weight
+
+    def forward(self, class_logits: torch.Tensor, mask_logits: torch.Tensor, targets: Dict[str, torch.Tensor]) -> torch.Tensor:
+        """Greedy IoU matching between queries and GT instances for loss computation."""
+        B, Q, C = class_logits.shape
+        total = []
+        for b in range(B):
+            labels = targets['labels'][b].to(class_logits.device)  # [K]
+            gt_masks = targets['masks'][b].to(mask_logits.device).float()  # [K,H,W]
+            K = int(labels.shape[0])
+            if K == 0:
+                continue
+            # Upsample predicted mask logits to GT size
+            pred_ml = mask_logits[b]
+            if pred_ml.shape[-2:] != gt_masks.shape[-2:]:
+                pred_ml = torch.nn.functional.interpolate(pred_ml.unsqueeze(0), size=gt_masks.shape[-2:], mode='bilinear', align_corners=False).squeeze(0)
+            pred_probs = torch.sigmoid(pred_ml)  # [Q,H,W]
+            # Compute IoU matrix between binarized preds and GT
+            bin_preds = (pred_probs > 0.5).float()
+            ious = []
+            for k in range(K):
+                g = gt_masks[k]
+                inter = (bin_preds * g).flatten(1).sum(dim=1)  # [Q]
+                union = bin_preds.flatten(1).sum(dim=1) + g.flatten().sum() - inter
+                iou = torch.where(union>0, inter/torch.clamp_min(union, 1e-6), torch.zeros_like(inter))
+                ious.append(iou)
+            iou_mat = torch.stack(ious, dim=0) if K>0 else torch.zeros(0, Q, device=mask_logits.device)
+            # Greedy matching
+            matched_q = []
+            matched_k = []
+            iou_copy = iou_mat.clone()
+            for _ in range(min(Q, K)):
+                k_idx, q_idx = torch.nonzero(iou_copy==iou_copy.max(), as_tuple=True)
+                if iou_copy.numel()==0:
+                    break
+                k0 = int(k_idx[0].item())
+                q0 = int(q_idx[0].item())
+                if iou_copy[k0, q0] <= 0:
+                    break
+                matched_q.append(q0)
+                matched_k.append(k0)
+                iou_copy[k0, :] = -1
+                iou_copy[:, q0] = -1
+            if len(matched_q) == 0:
+                # fallback: take top-K queries
+                matched_q = list(range(min(Q, K)))
+                matched_k = list(range(min(Q, K)))
+            mq = torch.tensor(matched_q, device=class_logits.device, dtype=torch.long)
+            mk = torch.tensor(matched_k, device=class_logits.device, dtype=torch.long)
+            # Classification loss on matched pairs
+            cls = self.cls_loss(class_logits[b, mq], labels[mk])
+            # Mask losses on matched pairs
+            ml_sel = pred_ml[mq]
+            g_sel = gt_masks[mk]
+            bce = self.bce(ml_sel, g_sel)
+            probs = torch.sigmoid(ml_sel)
+            smooth = 1e-6
+            inter = (probs * g_sel).sum(dim=(1,2))
+            union = probs.sum(dim=(1,2)) + g_sel.sum(dim=(1,2))
+            dice = 1 - ((2*inter + smooth) / (union + smooth)).mean()
+            total.append(self.cls_weight*cls + self.bce_weight*bce + self.dice_weight*dice)
+        if len(total) == 0:
+            return class_logits.sum() * 0
+        return torch.stack(total).mean()
+
+
+class InstanceTrainer:
+    def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer, device: torch.device, scaler: Optional[GradScaler] = None):
+        self.model = model
+        self.optimizer = optimizer
+        self.device = device
+        self.scaler = scaler or GradScaler(enabled=True)
+        self.criterion = InstanceLoss()
+
+    def train_one_epoch(self, loader: DataLoader, epoch: int) -> Dict[str, float]:
+        self.model.train()
+        total_loss = 0.0
+        steps = 0
+        for batch in tqdm(loader, desc=f"Train Epoch {epoch+1}", leave=False):
+            images = batch['image'].to(self.device, non_blocking=True)
+            masks_list = batch['masks']  # list of [K_i,H,W] tensors
+            labels_list = batch['labels']  # list of [K_i] tensors
+            # Ensure dtype/device for targets lazily in loss
+            targets = {'masks': masks_list, 'labels': labels_list}
+            self.optimizer.zero_grad(set_to_none=True)
+            with autocast(enabled=True):
+                outputs = self.model(images)
+                loss = self.criterion(outputs['class_logits'], outputs['mask_logits'], targets)
+            self.scaler.scale(loss).backward()
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            total_loss += float(loss.detach().item())
+            steps += 1
+        return { 'loss': total_loss/max(steps,1) }
+
+    def _to_coco_results(self, outputs: Dict[str, torch.Tensor], batch: Dict[str, Any], image_ids: List[int]) -> List[Dict[str, Any]]:
+        class_probs = outputs['class_logits'].softmax(-1)   # [B,Q,C]
+        mask_logits = outputs['mask_logits']                # [B,Q,h,w]
+        results: List[Dict[str, Any]] = []
+        B, Q, h, w = mask_logits.shape
+        for b in range(B):
+            probs, cls_ids = class_probs[b].max(dim=-1)  # [Q]
+            # Upsample masks to image size
+            img_h, img_w = batch['image'].shape[-2:]
+            ml = mask_logits[b]
+            if (h, w) != (img_h, img_w):
+                ml = torch.nn.functional.interpolate(ml.unsqueeze(0), size=(img_h, img_w), mode='bilinear', align_corners=False).squeeze(0)
+            masks = (torch.sigmoid(ml) > 0.3).float().cpu().numpy()  # [Q,H,W]
+            for q in range(Q):
+                score = float(probs[q].cpu().item())
+                if score < 0.01:
+                    continue
+                m = masks[q].astype(np.uint8)
+                if m.sum() == 0:
+                    continue
+                rle = mask_encode(np.asfortranarray(m))
+                rle['counts'] = rle['counts'].decode('ascii')
+                results.append({
+                    'image_id': int(image_ids[b]),
+                    # Map class index back to COCO category id if provided in batch
+                    'category_id': int(batch.get('catid_map', {}).get(int(cls_ids[q].cpu().item()), int(cls_ids[q].cpu().item()))),
+                    'segmentation': rle,
+                    'score': score
+                })
+        return results
+
+    def validate(self, loader: DataLoader, coco_gt) -> Dict[str, float]:
+        self.model.eval()
+        all_results: List[Dict[str, Any]] = []
+        with torch.no_grad():
+            for batch in tqdm(loader, desc="Validating", leave=False):
+                images = batch['image'].to(self.device, non_blocking=True)
+                image_ids = batch['image_id'] if isinstance(batch['image_id'], list) else batch['image_id'].tolist()
+                outputs = self.model(images)
+                res = self._to_coco_results(outputs, batch, image_ids)
+                all_results.extend(res)
+        metrics = evaluate_coco_instance(coco_gt, all_results)
+        return metrics
+
+

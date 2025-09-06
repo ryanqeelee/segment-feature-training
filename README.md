@@ -1,99 +1,78 @@
-# DINOv3 Pure Linear Probing Training
+# DINOv3 Instance Segmentation Training
 
-Production-ready semantic segmentation training using DINOv3 + UPerNet for MVTec-D2S dataset.
+End-to-end instance segmentation on MVTec-D2S using DINOv3 backbone with Mask2Former-lite (default) or EoMT-lite heads, plus COCO mAP evaluation and instance feature extraction readiness for retrieval.
 
 ## Features
 
-- **Pure Linear Probing**: Official Facebook Research best practice
-- **Memory Efficient**: Feature caching prevents memory leaks during frozen backbone training
-- **Security Hardened**: Safe checkpoint loading, input validation
-- **Production Ready**: Error handling, logging, distributed training
-- **High Performance**: 50% faster, 40% less memory vs traditional fine-tuning
+- Instance heads: Mask2Former-lite (default) and EoMT-lite, pluggable
+- DINOv3-ViT-B/16 frozen backbone with multi-layer features [2,5,8,11]
+- COCO metrics in logs: mAP, AP50, AP75, mAR (per-epoch)
+- Albumentations online增强（多尺度/几何/光照），支持 CutMix 可配
+- tqdm 训练/验证进度条，A100 80G 可大批量训练
+- 数据准备脚本支持合并 `dataset/raw/mvtec-d2s/augmented` 到 train
 
 ## Quick Start
 
 ```bash
-cd modelkit/training
+cd /data3/projects/aipos_training
 python -m venv venv && source venv/bin/activate
-pip install -r requirements_training.txt
-python scripts/train_segmentation.py --config configs/training_config.yml
+pip install -r requirements.txt
+
+# Mask2Former (默认)
+nohup python scripts/train_segmentation.py --config configs/instance_mask2former.yml --no-dry-run > logs/mask2former_$(date +%Y%m%d_%H%M%S).log 2>&1 &
+
+# EoMT（对比）
+nohup python scripts/train_segmentation.py --config configs/instance_eomt.yml --model-type instance_eomt --no-dry-run > logs/eomt_$(date +%Y%m%d_%H%M%S).log 2>&1 &
 ```
+
+常用参数：
+- `--epochs 80 --batch-size 24`（A100 80G 可进一步调大）
+- 本地 DINOv3 权重（默认）：`DINOV3_LOCAL_WEIGHTS=/data3/projects/aipos_training/models/facebook/dinov3-vitb16-pretrain-lvd1689m`
 
 ## Architecture
 
-**DINOv3-ViTB16** (frozen) → **FPN** → **UPerNet** → 62-class segmentation
-
-- **Strategy**: Pure Linear Probing (official best practice)
-- **Input**: 640×640 RGB images  
-- **Output**: Pixel-level segmentation masks
-- **Performance**: 50% faster, 40% less memory vs traditional fine-tuning
-
-## Commands
-
-### Training
-```bash
-# Basic training
-python scripts/train_segmentation.py --config configs/training_config.yml
-
-# Multi-GPU distributed
-python -m torch.distributed.launch --nproc_per_node=2 \
-    scripts/train_segmentation.py --config configs/training_config.yml --distributed
-
-# Resume from checkpoint
-python scripts/train_segmentation.py --config configs/training_config.yml \
-    --resume checkpoints/latest.pth
-```
-
-### Evaluation
-```bash
-python scripts/evaluate_model.py \
-    --checkpoint checkpoints/best_model.pth \
-    --data-config configs/data_mvtec_d2s.yml
-```
+**DINOv3-ViTB16 (frozen)** → **FPN** → **Pixel Decoder** → **Instance Head (Mask2Former-lite / EoMT-lite)** → 实例掩码 + 分类分数
 
 ## Configuration
 
-- `configs/training_config.yml` - Pure Linear Probing configuration
-- `configs/dinov3_upernet_62cls.yml` - Detailed model configuration
-- `configs/data_mvtec_d2s.yml` - Dataset configuration
+- `configs/instance_mask2former.yml`（paths.checkpoint_dir/log_dir 已分目录）
+- `configs/instance_eomt.yml`（同上）
 
 ## Data Setup
 
-Ensure MVTec-D2S dataset structure:
+目标结构（COCO 实例）：
 ```
 dataset/mvtec-d2s/
-├── train/images/
-├── train/annotations/
-├── val/images/
-├── val/annotations/
-└── instances_*.json
+├── images/train/*.jpg
+├── images/val/*.jpg
+└── annotations/instances_{train,val}.json
+```
+准备脚本（含 augmented 合并）：
+```bash
+python scripts/prepare_mvtec_d2s.py --raw-dir dataset/raw/mvtec-d2s --out-dir dataset/mvtec-d2s --include-augmented
 ```
 
-## Key Features
+## Evaluation
 
-- ✅ **Memory efficient**: Feature caching prevents memory leaks
-- ✅ **Security hardened**: Safe checkpoint loading, input validation
-- ✅ **Production ready**: Error handling, logging, distributed training
-- ✅ **Best practices**: Based on official DINOv3 recommendations
+训练中验证阶段自动评估并在日志打印：
+```
+Epoch X/Y - Val mAP: 0.xxxx, AP50: 0.xxxx, AP75: 0.xxxx, mAR: 0.xxxx
+```
+
+## Visualization
+
+```bash
+python tests/visualize_instances.py
+# 输出到 outputs/instance_vis_3x3.png
+```
 
 ## Requirements
 
-- PyTorch ≥ 2.0
-- CUDA-capable GPU with 8GB+ VRAM
-- Python 3.8+
-
-See `requirements_training.txt` for complete dependency list.
-
-## Performance
-
-| Method | Training Time | GPU Memory | Expected mIoU |
-|--------|---------------|------------|---------------|
-| Pure Linear Probing | ~6 hours | ~6GB | 0.88+ |
-| Traditional Fine-tuning | ~12 hours | ~10GB | 0.85+ |
+- PyTorch ≥ 2.0, CUDA GPU（A100 80G 推荐）
+- 详见 `requirements.txt`
 
 ## Troubleshooting
 
-**CUDA out of memory**: Reduce `batch_size` in config file  
-**Dataset not found**: Check `dataset_path` in config  
-**Checkpoint issues**: Use `--no-resume` to skip checkpoint loading
+- **权重加载**：未设置 `DINOV3_LOCAL_WEIGHTS` 时使用默认本地目录；本地 HF 失败后尝试本地 hub，最后远程 hub。
+- **显存**：调整 `dataset.batch_size`；已启用混合精度与高效数据加载。
 

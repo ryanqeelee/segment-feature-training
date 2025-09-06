@@ -1,23 +1,10 @@
 #!/usr/bin/env python3
 """
-Main Training Script for DINOv3 + FPN + UPerNet Segmentation
+Main Training Script for DINOv3 Instance Segmentation
 
-This script provides a complete command-line interface for training the
-DINOv3 + FPN + UPerNet segmentation model on MVTec-D2S dataset.
-
-Usage:
-    python scripts/train_segmentation.py --config configs/dinov3_upernet_62cls.yml
-    python scripts/train_segmentation.py --config configs/dinov3_upernet_62cls.yml --resume checkpoints/latest.pth
-    
-Features:
-- Complete training pipeline with all components integrated
-- Command-line argument parsing with YAML config support
-- Automatic dataset loading and preprocessing
-- Multi-GPU training support with DistributedDataParallel
-- Comprehensive logging and monitoring
-- Automatic checkpoint management
-- Training resumption support
-- Performance profiling and memory monitoring
+This script provides a command-line interface for training DINOv3-based
+instance segmentation (Mask2Former-lite by default, EoMT-lite optional)
+on the MVTec-D2S dataset with COCO-style evaluation.
 """
 
 import argparse
@@ -42,9 +29,9 @@ script_dir = Path(__file__).parent
 project_root = script_dir.parent
 sys.path.insert(0, str(project_root / 'src'))
 
-from models.segmentation_model import create_segmentation_model
-from data.mvtec_dataset import create_mvtec_dataloaders
-from training.trainer import create_trainer, TrainingConfig, TrainingUtils
+from models.instance.model import InstanceSegModel
+from data.mvtec_instance_dataset import create_instance_dataloaders
+from training.instance_trainer import InstanceTrainer
 from utils.logging_utils import setup_training_logger
 from utils.checkpoint_utils import CheckpointManager
 from utils.security import load_config_securely, SecurityError
@@ -73,9 +60,9 @@ def parse_arguments():
     parser.add_argument(
         '--model-type',
         type=str,
-        default='pure_linear_probing',
-        choices=['training', 'production', 'lightweight', 'pure_linear_probing', 'legacy'],
-        help='Model configuration type (overrides config if provided)'
+        default='instance_mask2former',
+        choices=['instance_mask2former', 'instance_eomt', 'training', 'production', 'lightweight', 'pure_linear_probing', 'legacy'],
+        help='Model configuration type (instance_mask2former default)'
     )
     
     # Dataset arguments
@@ -280,13 +267,21 @@ def setup_distributed_training(args):
 def create_model_and_optimizer(config: Dict[str, Any], args, device):
     """Create model and setup for training"""
     model_config = config.get('model', {})
-    model_type = args.model_type or model_config.get('type', 'training')
-    num_classes = model_config.get('num_classes', 62)
+    model_type = args.model_type or model_config.get('type', 'instance_mask2former')
+    num_classes = model_config.get('num_classes', 61)
     
     logger.info(f"Creating {model_type} model with {num_classes} classes")
     
-    # Create model
-    model = create_segmentation_model(model_type, num_classes=num_classes)
+    # Create model (instance pipeline only)
+    head_type = 'mask2former' if model_type == 'instance_mask2former' else ('eomt' if model_type == 'instance_eomt' else 'mask2former')
+    head_cfg = model_config.get('head', {}) if isinstance(model_config.get('head', {}), dict) else {}
+    model = InstanceSegModel(
+        head_type=head_type,
+        num_classes=num_classes,
+        num_queries=model_config.get('num_queries', 100),
+        head_d_model=head_cfg.get('d_model', 256),
+        head_num_layers=head_cfg.get('num_layers', 3),
+    )
     
     # Move model to device
     model = model.to(device)
@@ -331,8 +326,8 @@ def create_dataloaders(config: Dict[str, Any], args):
     
     logger.info(f"Creating data loaders from: {dataset_path}")
     
-    # Create data loaders
-    train_loader, val_loader = create_mvtec_dataloaders(**dataset_config)
+    # Create data loaders (instance seg only)
+    train_loader, val_loader = create_instance_dataloaders(**dataset_config)
     
     logger.info(f"Training samples: {len(train_loader.dataset)}")
     logger.info(f"Validation samples: {len(val_loader.dataset)}")
@@ -345,6 +340,13 @@ def create_dataloaders(config: Dict[str, Any], args):
 def create_training_controller(model, config: Dict[str, Any], args):
     """Create training controller with configuration"""
     training_config = config.get('training', {})
+    # Prefer YAML paths (per-head) over CLI defaults
+    paths_cfg = config.get('paths', {})
+    if isinstance(paths_cfg, dict):
+        if paths_cfg.get('checkpoint_dir'):
+            args.checkpoint_dir = paths_cfg['checkpoint_dir']
+        if paths_cfg.get('log_dir'):
+            args.log_dir = paths_cfg['log_dir']
     
     # Override config with command line arguments
     if args.epochs:
@@ -362,7 +364,14 @@ def create_training_controller(model, config: Dict[str, Any], args):
     })
     
     # Create trainer
-    trainer = create_trainer(model, training_config)
+    if args.model_type in ('instance_mask2former', 'instance_eomt'):
+        # Simple AdamW with model parameter groups
+        base_lr = training_config.get('learning_rate', 1e-4)
+        param_groups = model.get_parameter_groups(base_lr)
+        optimizer = torch.optim.AdamW(param_groups, lr=base_lr, weight_decay=training_config.get('weight_decay', 0.01))
+        trainer = InstanceTrainer(model, optimizer, torch.device(training_config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu')))
+    else:
+        trainer = create_trainer(model, training_config)
     
     logger.info("Training controller created successfully")
     return trainer
@@ -371,28 +380,24 @@ def create_training_controller(model, config: Dict[str, Any], args):
 def print_training_summary(args, config: Dict[str, Any], model, train_loader):
     """Print comprehensive training summary"""
     training_config = config.get('training', {})
+    dataset_config = config.get('dataset', {})
     
-    # Memory usage estimation
-    batch_size = args.batch_size or training_config.get('batch_size', 8)
-    memory_estimate = TrainingUtils.estimate_memory_usage(
-        batch_size=batch_size,
-        mixed_precision=training_config.get('use_mixed_precision', True)
-    )
-    
-    # Training time estimation
-    time_estimate = TrainingUtils.calculate_training_time_estimate(
-        num_samples=len(train_loader.dataset),
-        batch_size=batch_size,
-        epochs=args.epochs or training_config.get('epochs', 100),
-        seconds_per_batch=2.5  # Estimated
-    )
+    # Batch size used by dataloader
+    batch_size = dataset_config.get('batch_size', args.batch_size or training_config.get('batch_size', 8))
     
     print("\n" + "="*80)
     print("TRAINING SUMMARY")
     print("="*80)
     print(f"Dataset: MVTec-D2S ({len(train_loader.dataset)} samples)")
-    print(f"Model: DINOv3 + FPN + UPerNet ({model.num_classes} classes)")
-    print(f"Batch size: {batch_size} (effective: {batch_size * training_config.get('gradient_accumulation_steps', 4)})")
+    try:
+        minfo = model.get_model_info()
+        mname = minfo.get('model_name', 'InstanceSeg')
+        ncls = minfo.get('num_classes', getattr(model, 'num_classes', ''))
+    except Exception:
+        mname = 'InstanceSeg'
+        ncls = getattr(model, 'num_classes', '')
+    print(f"Model: {mname} ({ncls} classes)")
+    print(f"Batch size: {batch_size} (effective: {batch_size * training_config.get('gradient_accumulation_steps', 1)})")
     print(f"Epochs: {args.epochs or training_config.get('epochs', 100)}")
     print(f"Learning rate: {args.learning_rate or training_config.get('learning_rate', 1e-4)}")
     print(f"Mixed precision: {training_config.get('use_mixed_precision', True)}")
@@ -400,23 +405,27 @@ def print_training_summary(args, config: Dict[str, Any], model, train_loader):
     print(f"Device: {training_config.get('device', 'auto')}")
     print(f"Distributed: {args.distributed}")
     print()
-    print("ESTIMATED RESOURCES:")
-    print(f"GPU memory usage: ~{memory_estimate['total_mb']:.0f} MB")
-    print(f"Training time: ~{time_estimate['total_hours']:.1f} hours ({time_estimate['total_days']:.1f} days)")
-    print(f"Steps per epoch: {time_estimate['steps_per_epoch']}")
+    # Basic runtime info
+    try:
+        steps_per_epoch = len(train_loader)
+    except Exception:
+        steps_per_epoch = 'N/A'
+    print("RUNTIME INFO:")
+    print(f"Steps per epoch: {steps_per_epoch}")
     print()
-    strategy = training_config.get('training_strategy', 'pure_linear_probing')
-    if strategy == 'pure_linear_probing':
-        print("TRAINING STRATEGY: Pure Linear Probing")
-        print("- Backbone permanently frozen")
-        print("- Train segmentation head only (higher LR recommended)")
-    else:
-        print("PROGRESSIVE TRAINING STRATEGY:")
-        freeze_epochs = training_config.get('freeze_backbone_epochs', 10)
-        partial_epochs = training_config.get('partial_unfreeze_epochs', 20)
-        print(f"Stage 1: Frozen backbone (epochs 1-{freeze_epochs})")
-        print(f"Stage 2: Partial unfreezing (epochs {freeze_epochs+1}-{partial_epochs})")
-        print(f"Stage 3: Full fine-tuning (epochs {partial_epochs+1}+)")
+    if args.model_type not in ('instance_mask2former', 'instance_eomt'):
+        strategy = training_config.get('training_strategy', 'pure_linear_probing')
+        if strategy == 'pure_linear_probing':
+            print("TRAINING STRATEGY: Pure Linear Probing")
+            print("- Backbone permanently frozen")
+            print("- Train segmentation head only (higher LR recommended)")
+        else:
+            print("PROGRESSIVE TRAINING STRATEGY:")
+            freeze_epochs = training_config.get('freeze_backbone_epochs', 10)
+            partial_epochs = training_config.get('partial_unfreeze_epochs', 20)
+            print(f"Stage 1: Frozen backbone (epochs 1-{freeze_epochs})")
+            print(f"Stage 2: Partial unfreezing (epochs {freeze_epochs+1}-{partial_epochs})")
+            print(f"Stage 3: Full fine-tuning (epochs {partial_epochs+1}+)")
     print("="*80)
 
 
@@ -449,11 +458,46 @@ def run_training(args, config: Dict[str, Any]):
     # Start training
     try:
         logger.info("🚀 Starting training process...")
-        training_history = trainer.train(
-            train_loader=train_loader,
-            val_loader=val_loader,
-            resume_from=args.resume
-        )
+        if args.model_type in ('instance_mask2former', 'instance_eomt'):
+            # Minimal training loop for instance trainer
+            history = {'train_loss': []}
+            device = torch.device('cuda' if torch.cuda.is_available() and not args.no_cuda else 'cpu')
+            model.to(device)
+            from pycocotools.coco import COCO
+            coco_gt = COCO(str(Path(args.dataset_path) / 'annotations' / 'instances_val.json'))
+            epochs = args.epochs or config.get('training', {}).get('epochs', 10)
+            eval_every = config.get('training', {}).get('eval_every_epochs', 0)
+            for epoch in range(epochs):
+                train_metrics = trainer.train_one_epoch(train_loader, epoch)
+                history.setdefault('train_loss', []).append(train_metrics['loss'])
+                logger.info(f"Epoch {epoch+1}/{epochs} - Train Loss: {train_metrics['loss']:.4f}")
+                # Validation schedule: every eval_every epochs if >0, otherwise only final epoch
+                do_validate = (val_loader is not None) and (
+                    (isinstance(eval_every, int) and eval_every > 0 and (epoch + 1) % eval_every == 0)
+                    or (epoch == epochs - 1)
+                )
+                if do_validate:
+                    metrics = trainer.validate(val_loader, coco_gt)
+                    if epoch == epochs - 1 and (not eval_every or eval_every <= 0):
+                        logger.info(
+                            f"Final Val - mAP: {metrics['mAP']:.4f}, AP50: {metrics['AP50']:.4f}, AP75: {metrics['AP75']:.4f}, mAR: {metrics.get('mAR', 0.0):.4f}"
+                        )
+                    else:
+                        logger.info(
+                            f"Epoch {epoch+1}/{epochs} - Val mAP: {metrics['mAP']:.4f}, AP50: {metrics['AP50']:.4f}, AP75: {metrics['AP75']:.4f}, mAR: {metrics.get('mAR', 0.0):.4f}"
+                        )
+                    history.setdefault('val_mAP', []).append(metrics['mAP'])
+                    history.setdefault('val_AP50', []).append(metrics['AP50'])
+                    history.setdefault('val_AP75', []).append(metrics['AP75'])
+                    if 'mAR' in metrics:
+                        history.setdefault('val_mAR', []).append(metrics['mAR'])
+            training_history = history
+        else:
+            training_history = trainer.train(
+                train_loader=train_loader,
+                val_loader=val_loader,
+                resume_from=args.resume
+            )
         
         logger.info("✅ Training completed successfully!")
         
