@@ -115,8 +115,13 @@ class TrainingConfig:
         self.cosine_restarts = cosine_restarts
         
         self.training_strategy = training_strategy
-        self.freeze_backbone_epochs = freeze_backbone_epochs
-        self.partial_unfreeze_epochs = partial_unfreeze_epochs
+        # Progressive-only fields: zero them out when using pure_linear_probing to avoid confusion
+        if training_strategy == 'pure_linear_probing':
+            self.freeze_backbone_epochs = 0
+            self.partial_unfreeze_epochs = 0
+        else:
+            self.freeze_backbone_epochs = freeze_backbone_epochs
+            self.partial_unfreeze_epochs = partial_unfreeze_epochs
         self.unfreeze_last_n_layers = unfreeze_last_n_layers
         self.backbone_frozen = backbone_frozen
         
@@ -239,11 +244,31 @@ class SegmentationTrainer:
             head_lr_ratio=1.0
         )
         
+        # Filter out groups that have no trainable parameters (e.g., permanently frozen backbone)
+        filtered_groups = []
+        for group in param_groups:
+            # Convert potential generator to a concrete list to avoid exhaustion
+            params_list = list(group.get('params', []))
+            # Keep only trainable parameters
+            trainable_params = [p for p in params_list if p.requires_grad]
+            if len(trainable_params) == 0:
+                continue
+            # Replace the group's params with the concrete list
+            new_group = dict(group)
+            new_group['params'] = trainable_params
+            filtered_groups.append(new_group)
+        if len(filtered_groups) != len(param_groups):
+            logger.info(f"Optimizer param groups filtered: {len(param_groups)} -> {len(filtered_groups)} (removed non-trainable groups)")
+        param_groups = filtered_groups if filtered_groups else param_groups
+        
         self.optimizer = optim.AdamW(
             param_groups,
             weight_decay=self.config.weight_decay,
             eps=1e-8
         )
+        # Preserve initial learning rates for warmup (avoid compounding updates)
+        for group in self.optimizer.param_groups:
+            group.setdefault('initial_lr', group.get('lr', self.config.learning_rate))
         logger.info(f"Optimizer initialized with {len(param_groups)} parameter groups")
     
     def _setup_scheduler(self):
@@ -369,7 +394,8 @@ class SegmentationTrainer:
             warmup_factor = min(1.0, step / total_warmup_steps)
             
             for param_group in self.optimizer.param_groups:
-                param_group['lr'] = param_group['lr'] * warmup_factor
+                base_lr = param_group.get('initial_lr', param_group['lr'])
+                param_group['lr'] = base_lr * warmup_factor
     
     def train_epoch(self, train_loader: DataLoader, epoch: int) -> Dict[str, float]:
         """Train for one epoch"""
@@ -505,21 +531,20 @@ class SegmentationTrainer:
                     with autocast():
                         main_logits, aux_logits = self.model(images, return_aux=True)
                         loss_dict = self.criterion(
-                            main_logits, aux_logits, masks,
-                            return_individual_losses=True
+                            (main_logits, aux_logits), masks,
+                            return_components=True
                         )
                         batch_loss = loss_dict['total_loss']
                 else:
                     main_logits, aux_logits = self.model(images, return_aux=True)
                     loss_dict = self.criterion(
-                        main_logits, aux_logits, masks,
-                        return_individual_losses=True
+                        (main_logits, aux_logits), masks,
+                        return_components=True
                     )
                     batch_loss = loss_dict['total_loss']
                 
-                # Update metrics
-                predictions = torch.softmax(main_logits, dim=1)
-                self.metrics.update(predictions, masks)
+                # Update metrics（在 no_grad 下仅用 argmax，不保留梯度，避免额外显存和计算）
+                self.metrics.update(main_logits, masks)
                 
                 total_loss += batch_loss.item()
                 step_count += 1
@@ -527,9 +552,9 @@ class SegmentationTrainer:
                 # Update progress bar
                 pbar.set_postfix({'val_loss': f"{batch_loss.item():.4f}"})
         
-        # Compute final metrics
-        metric_results = self.metrics.compute()
-        metric_results['loss'] = total_loss / step_count
+        # Compute final metrics (summary scalars only)
+        metric_results = self.metrics.compute_summary()
+        metric_results['loss'] = (total_loss / step_count).item() if isinstance(total_loss, torch.Tensor) else (total_loss / step_count)
         
         # 🚀 PERFORMANCE: Log feature cache performance during validation
         if hasattr(self.model, 'get_cache_stats'):

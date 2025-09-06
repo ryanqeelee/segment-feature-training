@@ -36,7 +36,7 @@ import math
 import os
 import shutil
 from pathlib import Path
-from typing import Dict, List, Tuple, Any
+from typing import Dict, List, Tuple, Any, Union
 
 
 def read_meta(meta_path: Path) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:

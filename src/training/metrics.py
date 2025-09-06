@@ -114,7 +114,7 @@ class IoUMetric:
         
         # 计算均值IoU (排除没有样本的类别)
         valid_classes = self.union > 0
-        mean_iou = class_iou[valid_classes].mean() if valid_classes.sum() > 0 else torch.tensor(0.0)
+        mean_iou = class_iou[valid_classes].mean() if valid_classes.sum().item() > 0 else torch.tensor(0.0)
         
         # 计算频率加权IoU
         class_freq = self.union / self.union.sum()
@@ -202,7 +202,7 @@ class PixelAccuracyMetric:
         
         # 平均类别准确率 (只包含有样本的类别)
         valid_classes = self.total_pixels > 0
-        mean_class_acc = class_acc[valid_classes].mean() if valid_classes.sum() > 0 else torch.tensor(0.0)
+        mean_class_acc = class_acc[valid_classes].mean() if valid_classes.sum().item() > 0 else torch.tensor(0.0)
         
         return {
             'overall_pixel_accuracy': torch.tensor(overall_acc),
@@ -243,26 +243,25 @@ class ConfusionMatrix:
             predictions = predictions.argmax(dim=1)
         
         # 确保设备一致
-        if self.confusion_matrix.device != predictions.device:
-            self.confusion_matrix = self.confusion_matrix.to(predictions.device)
+        device = predictions.device
+        if self.confusion_matrix.device != device:
+            self.confusion_matrix = self.confusion_matrix.to(device)
         
-        # 展平张量
-        predictions_flat = predictions.view(-1)
-        targets_flat = targets.view(-1)
-        
-        # 创建有效mask
+        # 展平张量并过滤 ignore
+        preds = predictions.view(-1)
+        targs = targets.view(-1)
         if self.ignore_index is not None:
-            valid_mask = targets_flat != self.ignore_index
-            predictions_flat = predictions_flat[valid_mask]
-            targets_flat = targets_flat[valid_mask]
+            valid = targs != self.ignore_index
+            preds = preds[valid]
+            targs = targs[valid]
         
-        # 限制预测值在有效范围内
-        predictions_flat = torch.clamp(predictions_flat, 0, self.num_classes - 1)
-        targets_flat = torch.clamp(targets_flat, 0, self.num_classes - 1)
-        
-        # 更新混淆矩阵
-        for t, p in zip(targets_flat, predictions_flat):
-            self.confusion_matrix[t.long(), p.long()] += 1
+        # 限制范围并计算 vectorized 混淆矩阵
+        preds = torch.clamp(preds, 0, self.num_classes - 1).to(torch.long)
+        targs = torch.clamp(targs, 0, self.num_classes - 1).to(torch.long)
+        combined = targs * self.num_classes + preds
+        cm_flat = torch.bincount(combined, minlength=self.num_classes * self.num_classes)
+        cm = cm_flat.reshape(self.num_classes, self.num_classes)
+        self.confusion_matrix += cm
     
     def compute(self) -> Dict[str, torch.Tensor]:
         """计算基于混淆矩阵的指标"""

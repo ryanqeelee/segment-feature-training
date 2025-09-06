@@ -405,12 +405,18 @@ def print_training_summary(args, config: Dict[str, Any], model, train_loader):
     print(f"Training time: ~{time_estimate['total_hours']:.1f} hours ({time_estimate['total_days']:.1f} days)")
     print(f"Steps per epoch: {time_estimate['steps_per_epoch']}")
     print()
-    print("PROGRESSIVE TRAINING STRATEGY:")
-    freeze_epochs = training_config.get('freeze_backbone_epochs', 10)
-    partial_epochs = training_config.get('partial_unfreeze_epochs', 20)
-    print(f"Stage 1: Frozen backbone (epochs 1-{freeze_epochs})")
-    print(f"Stage 2: Partial unfreezing (epochs {freeze_epochs+1}-{partial_epochs})")
-    print(f"Stage 3: Full fine-tuning (epochs {partial_epochs+1}+)")
+    strategy = training_config.get('training_strategy', 'pure_linear_probing')
+    if strategy == 'pure_linear_probing':
+        print("TRAINING STRATEGY: Pure Linear Probing")
+        print("- Backbone permanently frozen")
+        print("- Train segmentation head only (higher LR recommended)")
+    else:
+        print("PROGRESSIVE TRAINING STRATEGY:")
+        freeze_epochs = training_config.get('freeze_backbone_epochs', 10)
+        partial_epochs = training_config.get('partial_unfreeze_epochs', 20)
+        print(f"Stage 1: Frozen backbone (epochs 1-{freeze_epochs})")
+        print(f"Stage 2: Partial unfreezing (epochs {freeze_epochs+1}-{partial_epochs})")
+        print(f"Stage 3: Full fine-tuning (epochs {partial_epochs+1}+)")
     print("="*80)
 
 

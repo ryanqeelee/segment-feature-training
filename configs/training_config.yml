@@ -55,7 +55,7 @@ dataset:
 # Training Configuration - Pure Linear Probing特化
 training:
   epochs: 60                         # 🔥 减少总轮数（更高效）
-  learning_rate: 0.0003              # 🔥 提高学习率（只训练头部）
+  learning_rate: 0.001               # 🔥 提高学习率（只训练头部，建议 1e-3）
   weight_decay: 0.01                 # 减少权重衰减
   batch_size: 12
   gradient_accumulation_steps: 2     # 减少累积步数（批大小已增加）
@@ -91,7 +91,7 @@ training:
   # Scheduler - 针对Pure Linear Probing优化
   scheduler_type: "cosine"
   warmup_epochs: 3                   # 减少预热轮数
-  min_lr: 0.000001
+  min_lr: 0.00001
 
 # 🔬 多尺度测试和TTA配置
 evaluation:

@@ -152,7 +152,7 @@ class DINOv3SegmentationModel(nn.Module):
         
         # DINOv3 backbone feature extraction
         backbone_features = self.backbone.get_intermediate_features(
-            x, layer_indices=[3, 6, 9, 11]
+            x, layer_indices=[2, 5, 8, 11]
         )
         
         # Feature pyramid network

@@ -204,8 +204,8 @@ class DINOv3ViTB16Backbone(nn.Module):
         x = x.to(self.device)
         
         if layer_indices is None:
-            # 默认提取4个层级用于FPN
-            layer_indices = [3, 6, 9, 11]  # 1/4层级的特征
+            # 默认提取4个层级用于FPN（0-based: 2,5,8,11 对应 1-based: 3,6,9,12）
+            layer_indices = [2, 5, 8, 11]
             
         with torch.cuda.amp.autocast(enabled=True):
             features = self.backbone.get_intermediate_layers(
