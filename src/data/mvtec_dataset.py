@@ -24,6 +24,7 @@ import numpy as np
 import json
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Union, Any
+import random as _random
 import logging
 from PIL import Image
 
@@ -69,7 +70,8 @@ class MVTecD2SDataset(Dataset):
                  num_classes: int = 60,
                  transforms: Optional[A.Compose] = None,
                  return_polygons: bool = False,
-                 min_area: int = 100):
+                 min_area: int = 100,
+                 augmentation: Optional[Dict[str, Any]] = None):
         
         self.data_root = Path(data_root)
         self.split = split
@@ -78,6 +80,8 @@ class MVTecD2SDataset(Dataset):
         self.transforms = transforms
         self.return_polygons = return_polygons
         self.min_area = min_area
+        self.augmentation: Dict[str, Any] = augmentation or {}
+        self._is_training: bool = (self.split == 'train')
         
         # Validate dataset structure
         self._validate_dataset_structure()
@@ -265,6 +269,17 @@ class MVTecD2SDataset(Dataset):
             # Create segmentation mask
             mask = self._create_segmentation_mask(image_id, original_shape)
             
+            # Optional CutMix before transforms
+            try:
+                cutmix_prob = float(self.augmentation.get('cutmix_prob', 0.0))
+            except Exception:
+                cutmix_prob = 0.0
+            if self._is_training and cutmix_prob > 0.0 and _random.random() < cutmix_prob:
+                try:
+                    image, mask = self._apply_cutmix(image, mask)
+                except Exception as _e:
+                    logger.debug(f"CutMix skipped due to error: {str(_e)}")
+
             # Prepare return dictionary
             item = {
                 'image': image,
@@ -315,6 +330,42 @@ class MVTecD2SDataset(Dataset):
             'mask': dummy_mask,
             'image_id': -1
         }
+
+    def _apply_cutmix(self, image: np.ndarray, mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Apply CutMix using a randomly selected second sample from the same split."""
+        if len(self.image_ids) < 2:
+            return image, mask
+        # sample a different index
+        base_idx = _random.randrange(0, len(self.image_ids))
+        j = base_idx if base_idx != 0 else (1 if len(self.image_ids) > 1 else 0)
+        j_image_id = self.image_ids[j]
+        j_info = self.coco.imgs[j_image_id]
+        j_image = self._load_image(j_image_id)
+        j_mask = self._create_segmentation_mask(j_image_id, (j_info['height'], j_info['width']))
+
+        H, W = image.shape[:2]
+        if j_image.shape[:2] != (H, W):
+            j_image = cv2.resize(j_image, (W, H))
+            j_mask = cv2.resize(j_mask, (W, H), interpolation=cv2.INTER_NEAREST)
+
+        lam = _random.random()
+        cut_rat = np.sqrt(1.0 - lam)
+        cut_w = int(W * cut_rat)
+        cut_h = int(H * cut_rat)
+        cx = _random.randint(0, W)
+        cy = _random.randint(0, H)
+        x1 = np.clip(cx - cut_w // 2, 0, W)
+        y1 = np.clip(cy - cut_h // 2, 0, H)
+        x2 = np.clip(cx + cut_w // 2, 0, W)
+        y2 = np.clip(cy + cut_h // 2, 0, H)
+        if x2 <= x1 or y2 <= y1:
+            return image, mask
+
+        mixed_image = image.copy()
+        mixed_mask = mask.copy()
+        mixed_image[y1:y2, x1:x2] = j_image[y1:y2, x1:x2]
+        mixed_mask[y1:y2, x1:x2] = j_mask[y1:y2, x1:x2]
+        return mixed_image, mixed_mask
     
     def get_class_names(self) -> List[str]:
         """Get list of class names"""
@@ -374,7 +425,8 @@ class MVTecD2SDataset(Dataset):
 
 
 def create_mvtec_transforms(image_size: Tuple[int, int] = (640, 640),
-                          is_training: bool = True) -> A.Compose:
+                          is_training: bool = True,
+                          augmentation: Optional[Dict[str, Any]] = None) -> A.Compose:
     """
     Create optimized data transforms for MVTec-D2S training
     
@@ -386,24 +438,39 @@ def create_mvtec_transforms(image_size: Tuple[int, int] = (640, 640),
         Albumentations composition
     """
     if is_training:
+        augmentation = augmentation or {}
+        geometric_prob = float(augmentation.get('geometric_prob', 0.5))
+        photometric_prob = float(augmentation.get('photometric_prob', 0.3))
+        multi_scale_training = bool(augmentation.get('multi_scale_training', False))
+        scale_range = augmentation.get('scale_range', [0.8, 1.2])
+        if not isinstance(scale_range, (list, tuple)) or len(scale_range) != 2:
+            scale_range = [0.8, 1.2]
+
+        base_geo = []
+        if multi_scale_training:
+            base_geo.append(A.RandomResizedCrop(height=image_size[0], width=image_size[1], scale=(float(scale_range[0]), float(scale_range[1])), ratio=(0.9, 1.1), p=1.0))
+        else:
+            base_geo.append(A.Resize(image_size[0], image_size[1]))
+        base_geo.extend([
+            A.RandomRotate90(p=min(0.3, geometric_prob)),
+            A.HorizontalFlip(p=min(0.5, geometric_prob))
+        ])
+
+        photo = A.OneOf([
+            A.RandomBrightnessContrast(brightness_limit=0.2, contrast_limit=0.2, p=1.0),
+            A.HueSaturationValue(hue_shift_limit=10, sat_shift_limit=20, val_shift_limit=10, p=1.0),
+            A.RandomGamma(gamma_limit=(80, 120), p=1.0),
+        ], p=photometric_prob)
+
+        noise_blur = A.OneOf([
+            A.GaussNoise(var_limit=(10, 50), p=1.0),
+            A.GaussianBlur(blur_limit=3, p=1.0),
+        ], p=0.2)
+
         transforms = A.Compose([
-            # Geometric transforms
-            A.Resize(image_size[0], image_size[1]),
-            A.RandomRotate90(p=0.3),
-            A.HorizontalFlip(p=0.5),
-            
-            # Photometric transforms
-            A.RandomBrightnessContrast(brightness_limit=0.2, contrast_limit=0.2, p=0.3),
-            A.HueSaturationValue(hue_shift_limit=10, sat_shift_limit=20, val_shift_limit=10, p=0.3),
-            A.RandomGamma(gamma_limit=(80, 120), p=0.2),
-            
-            # Noise and blur
-            A.OneOf([
-                A.GaussNoise(var_limit=(10, 50), p=0.3),
-                A.GaussianBlur(blur_limit=3, p=0.3),
-            ], p=0.2),
-            
-            # Normalization and tensor conversion
+            *base_geo,
+            photo,
+            noise_blur,
             A.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
             ToTensorV2()
         ])
@@ -447,7 +514,8 @@ def create_mvtec_dataloader(data_root: str,
         shuffle = is_training
     
     # Create transforms
-    transforms = create_mvtec_transforms(image_size, is_training)
+    augmentation_cfg = dataset_kwargs.get('augmentation', None)
+    transforms = create_mvtec_transforms(image_size, is_training, augmentation_cfg)
     
     # Create dataset
     dataset = MVTecD2SDataset(
@@ -501,7 +569,7 @@ def create_mvtec_dataloaders(
     """
     # Sanitize dataset kwargs: only allow ctor-supported keys
     allowed_dataset_keys = {
-        'num_classes', 'return_polygons', 'min_area'
+        'num_classes', 'return_polygons', 'min_area', 'augmentation'
     }
     sanitized_kwargs = {k: v for k, v in dataset_kwargs.items() if k in allowed_dataset_keys}
 
