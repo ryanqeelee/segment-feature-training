@@ -43,7 +43,7 @@ class DINOv3FrozenBackbone(nn.Module):
         self.input_size = input_size
         self.cache_features = cache_features
         
-        # 加载预训练模型
+        # 加载预训练模型（本地权重优先，其次本地hub仓，最后远程hub）
         self._load_pretrained_model(pretrained)
         
         # 永久冻结所有参数
@@ -54,6 +54,8 @@ class DINOv3FrozenBackbone(nn.Module):
         
         # 特征缓存
         self.feature_cache = {}
+        # 标记为永久冻结，供训练策略判断
+        self.is_permanently_frozen = True
         
         print(f"✅ DINOv3 Frozen Backbone initialized:")
         print(f"   - Model: {model_name}")
@@ -62,21 +64,78 @@ class DINOv3FrozenBackbone(nn.Module):
         print(f"   - All parameters frozen permanently")
         
     def _load_pretrained_model(self, pretrained: bool):
-        """加载预训练模型"""
-        if pretrained:
-            try:
-                # 使用torch.hub加载DINOv3
-                self.model = torch.hub.load(
-                    'facebookresearch/dinov3', 
-                    self.model_name,
-                    pretrained=True
-                )
-                print(f"✅ Loaded pretrained {self.model_name} from torch.hub")
-            except Exception as e:
-                print(f"❌ Failed to load from torch.hub: {e}")
-                raise RuntimeError(f"Cannot load DINOv3 model: {e}")
-        else:
+        """加载预训练模型（优先本地 safetensors/Transformers，其次本地 hub，最后远程 hub）"""
+        if not pretrained:
             raise ValueError("Pure Linear Probing requires pretrained weights!")
+
+        import os
+
+        # 1) 优先从本地 safetensors（HuggingFace 结构）加载
+        weights_dir = os.environ.get(
+            'DINOV3_LOCAL_WEIGHTS',
+            '/data3/projects/aipos_training/models/facebook/dinov3-vitb16-pretrain-lvd1689m'
+        )
+        if os.path.isdir(weights_dir) and os.path.isfile(os.path.join(weights_dir, 'model.safetensors')):
+            try:
+                from transformers import AutoModel
+                # 本地加载，不访问网络
+                self.model = AutoModel.from_pretrained(weights_dir, local_files_only=True)
+                # 使能中间层输出
+                if hasattr(self.model, 'config'):
+                    self.model.config.output_hidden_states = True
+                self._backend = 'hf'
+                print(f"✅ Loaded pretrained {self.model_name} from local HF dir: {weights_dir}")
+                return
+            except Exception as e:
+                print(f"⚠️  Failed to load HF model from '{weights_dir}': {e}")
+                # 继续尝试 hub
+
+        # 2) 尝试本地源码仓（torch.hub，需包含 hubconf.py）
+        local_repo = os.environ.get('DINOV3_LOCAL_REPO', 'models/facebook')
+        if os.path.isdir(local_repo):
+            # 1a) 该目录自身含 hubconf.py
+            hubconf = os.path.join(local_repo, 'hubconf.py')
+            candidate_paths = []
+            if os.path.isfile(hubconf):
+                candidate_paths.append(local_repo)
+            else:
+                # 1b) 扫描一级子目录，寻找含 hubconf.py 的仓库根
+                try:
+                    for entry in os.listdir(local_repo):
+                        subdir = os.path.join(local_repo, entry)
+                        if os.path.isdir(subdir) and os.path.isfile(os.path.join(subdir, 'hubconf.py')):
+                            candidate_paths.append(subdir)
+                    # 优先包含 dinov3 关键字的目录
+                    candidate_paths.sort(key=lambda p: ('dinov3' not in p, p))
+                except Exception:
+                    pass
+
+            for repo_path in candidate_paths:
+                try:
+                    self.model = torch.hub.load(
+                        repo_path,
+                        self.model_name,
+                        source='local',
+                        pretrained=True
+                    )
+                    print(f"✅ Loaded pretrained {self.model_name} from local repo: {repo_path}")
+                    return
+                except Exception as e:
+                    print(f"⚠️  Failed to load from local repo '{repo_path}': {e}")
+            # 若本地均失败，继续尝试 hub
+
+        # 3) 回退到 torch.hub 远程（需要外网或本地cache）
+        try:
+            self.model = torch.hub.load(
+                'facebookresearch/dinov3',
+                self.model_name,
+                pretrained=True
+            )
+            print(f"✅ Loaded pretrained {self.model_name} from torch.hub")
+            self._backend = 'hub'
+        except Exception as e:
+            print(f"❌ Failed to load from torch.hub: {e}")
+            raise RuntimeError(f"Cannot load DINOv3 model: {e}")
     
     def _freeze_permanently(self):
         """永久冻结所有参数，不可逆转"""
@@ -119,6 +178,32 @@ class DINOv3FrozenBackbone(nn.Module):
         
         # 使用no_grad确保不计算梯度，提升效率
         with torch.no_grad():
+            features: List[torch.Tensor] = []
+
+            if getattr(self, '_backend', None) == 'hf':
+                # Transformers 模型：使用 hidden_states 作为中间层输出
+                outputs = self.model(pixel_values=x, output_hidden_states=True)
+                hidden_states = outputs.hidden_states  # tuple: [embeddings, layer1, layer2, ...]
+                # 选择目标层（对应transformer层索引），注意hidden_states[0]是 embeddings
+                for idx in self.extract_layers:
+                    # transformer 第 idx 层对应 hidden_states[idx+1]
+                    hs = hidden_states[idx + 1]  # [B, N, C]
+                    # 计算并移除 CLS 与 register tokens
+                    N = hs.size(1)
+                    expected_patches = (self.input_size // 16) * (self.input_size // 16)
+                    reg_tokens = max(N - 1 - expected_patches, 0)
+                    start = 1 + reg_tokens
+                    patch_tokens = hs[:, start:, :]
+                    feat_dim = patch_tokens.size(-1)  # 768
+                    patch_hw = int((patch_tokens.size(1)) ** 0.5)
+                    feature_map = patch_tokens.transpose(1, 2).reshape(
+                        B, feat_dim, patch_hw, patch_hw
+                    )
+                    features.append(feature_map)
+
+                return features
+
+            # hub 模型分支（原始 dinov3 实现）
             # 获取patch embeddings
             x = self.model.patch_embed(x)  # [B, N, 768] where N = (H//16)*(W//16)
             
@@ -132,16 +217,22 @@ class DINOv3FrozenBackbone(nn.Module):
                 x = torch.cat((cls_tokens, x), dim=1)
             
             # 逐层提取特征
-            features = []
             for i, layer in enumerate(self.model.blocks):
                 x = layer(x)
                 
                 if i in self.extract_layers:
-                    # 移除cls token，只保留patch tokens
+                    # 计算并移除 CLS 与 register tokens
+                    tokens = x
+                    N = tokens.size(1)
+                    expected_patches = (self.input_size // 16) * (self.input_size // 16)
+                    reg_tokens = 0
                     if hasattr(self.model, 'cls_token'):
-                        patch_tokens = x[:, 1:, :]  # 移除第一个cls token
+                        reg_tokens = max(N - 1 - expected_patches, 0)
+                        start = 1 + reg_tokens
+                        patch_tokens = tokens[:, start:, :]
                     else:
-                        patch_tokens = x
+                        # 无 CLS，则直接按尾部 expected_patches 截取
+                        patch_tokens = tokens[:, -expected_patches:, :]
                     
                     # 重塑为空间特征图
                     feat_dim = patch_tokens.size(-1)  # 768
@@ -153,6 +244,64 @@ class DINOv3FrozenBackbone(nn.Module):
                     
                     features.append(feature_map)
             
+            return features
+
+    def get_intermediate_features(self, x: torch.Tensor, layer_indices: Optional[List[int]] = None) -> List[torch.Tensor]:
+        """与 segmentation_model 期望的接口对齐，返回多层特征图列表。
+
+        Args:
+            x: 输入图像 [B,3,H,W]
+            layer_indices: 需要提取的 transformer 层索引（如 [3,6,9,11]）
+        Returns:
+            List[Tensor]: 多尺度特征，每个为 [B,768,h,w]
+        """
+        B, C, H, W = x.shape
+        if H != self.input_size or W != self.input_size:
+            x = F.interpolate(x, size=(self.input_size, self.input_size), mode='bilinear', align_corners=False)
+        indices = layer_indices if layer_indices is not None else self.extract_layers
+
+        with torch.no_grad():
+            features: List[torch.Tensor] = []
+
+            if getattr(self, '_backend', None) == 'hf':
+                outputs = self.model(pixel_values=x, output_hidden_states=True)
+                hidden_states = outputs.hidden_states
+                for idx in indices:
+                    hs = hidden_states[idx + 1]  # [B, N, C]
+                    N = hs.size(1)
+                    expected_patches = (self.input_size // 16) * (self.input_size // 16)
+                    reg_tokens = max(N - 1 - expected_patches, 0)
+                    start = 1 + reg_tokens
+                    patch_tokens = hs[:, start:, :]
+                    feat_dim = patch_tokens.size(-1)
+                    patch_hw = int((patch_tokens.size(1)) ** 0.5)
+                    feature_map = patch_tokens.transpose(1, 2).reshape(B, feat_dim, patch_hw, patch_hw)
+                    features.append(feature_map)
+                return features
+
+            # hub 分支
+            x_tokens = self.model.patch_embed(x)
+            if hasattr(self.model, 'pos_embed'):
+                x_tokens = x_tokens + self.model.pos_embed
+            if hasattr(self.model, 'cls_token'):
+                cls_tokens = self.model.cls_token.expand(B, -1, -1)
+                x_tokens = torch.cat((cls_tokens, x_tokens), dim=1)
+
+            for i, layer in enumerate(self.model.blocks):
+                x_tokens = layer(x_tokens)
+                if i in indices:
+                    N = x_tokens.size(1)
+                    expected_patches = (self.input_size // 16) * (self.input_size // 16)
+                    if hasattr(self.model, 'cls_token'):
+                        reg_tokens = max(N - 1 - expected_patches, 0)
+                        start = 1 + reg_tokens
+                        patch_tokens = x_tokens[:, start:, :]
+                    else:
+                        patch_tokens = x_tokens[:, -expected_patches:, :]
+                    feat_dim = patch_tokens.size(-1)
+                    patch_h = patch_w = int((patch_tokens.size(1)) ** 0.5)
+                    feature_map = patch_tokens.transpose(1, 2).reshape(B, feat_dim, patch_h, patch_w)
+                    features.append(feature_map)
             return features
     
     def get_feature_dimensions(self) -> Dict[str, int]:

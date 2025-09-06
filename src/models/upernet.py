@@ -57,10 +57,11 @@ class PyramidPoolingModule(nn.Module):
             )
         
         # Bottleneck after concatenation
+        # Best practice: restore to head's main channel width (in_channels)
         total_channels = in_channels + len(pool_scales) * channels
         self.bottleneck = nn.Sequential(
-            nn.Conv2d(total_channels, channels, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(channels),
+            nn.Conv2d(total_channels, in_channels, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(in_channels),
             nn.ReLU(inplace=True),
             nn.Dropout2d(0.1)
         )
@@ -207,7 +208,7 @@ class UPerNetHead(nn.Module):
     
     def __init__(self,
                  fpn_channels: int = 256,
-                 num_classes: int = 62,
+                 num_classes: int = 61,
                  ppm_channels: int = 512,
                  dropout_rate: float = 0.1):
         super().__init__()

@@ -11,7 +11,7 @@ model:
   backbone:
     type: "dinov3_frozen"            # 🔥 使用永久冻结版本
     model_name: "dinov3_vitb16"
-    pretrained: false                 # 关闭在线下载，离线初始化
+    pretrained: true                  # 启用预训练（将优先从本地 models/facebook 加载）
     freeze_permanently: true         # 🔥 永久冻结，不可逆转
     extract_layers: [2, 5, 8, 11]    # 提取最后4层特征
     input_size: 640
@@ -30,8 +30,7 @@ model:
     in_channels: [256, 256, 256, 256]
     channels: 512
     num_classes: 61
-    dropout_ratio: 0.15              # 增加dropout防止过拟合
-    use_auxiliary_head: false        # 简化架构
+    dropout_rate: 0.15               # 增加dropout防止过拟合
 
 # Dataset Configuration - 优化批大小
 dataset:
@@ -56,7 +55,7 @@ dataset:
 # Training Configuration - Pure Linear Probing特化
 training:
   epochs: 60                         # 🔥 减少总轮数（更高效）
-  learning_rate: 3e-4                # 🔥 提高学习率（只训练头部）
+  learning_rate: 0.0003              # 🔥 提高学习率（只训练头部）
   weight_decay: 0.01                 # 减少权重衰减
   batch_size: 12
   gradient_accumulation_steps: 2     # 减少累积步数（批大小已增加）
@@ -70,31 +69,29 @@ training:
   
   # Gradient settings
   gradient_checkpointing: false      # 🔥 冻结backbone后不需要
-  max_grad_norm: 0.5                 # 更严格的梯度裁剪
-  
+  gradient_clipping: 0.5             # 更严格的梯度裁剪（对齐TrainingConfig）
+
   # Early stopping - 更快收敛
   early_stopping_patience: 12       # 减少早停耐心
-  monitor_metric: "miou"
   
   # Checkpointing
   save_every_epochs: 3               # 更频繁保存（训练更快）
-  keep_best_checkpoints: 5
+  keep_last_n_checkpoints: 5
   
   # Validation
-  validate_every_epochs: 1
+  eval_every_epochs: 1
   
-  # 🔥 优化的损失函数权重（基于官方最佳实践）
-  loss_weights:
-    crossentropy: 1.0                # 主损失
-    dice: 0.1                       # 🔥 大幅降低dice权重
-    focal: 0.0                      # 🔥 完全移除focal loss
-    consistency: 0.05               # 🔥 添加patch一致性损失
+  # 损失配置（可选）
+  # loss_config:
+  #   loss_type: "combined"
+  #   ce_weight: 1.0
+  #   dice_weight: 0.1
+  #   focal_weight: 0.0
   
   # Scheduler - 针对Pure Linear Probing优化
-  scheduler:
-    type: "cosine"
-    warmup_epochs: 3                 # 减少预热轮数
-    min_lr: 1e-6
+  scheduler_type: "cosine"
+  warmup_epochs: 3                   # 减少预热轮数
+  min_lr: 0.000001
 
 # 🔬 多尺度测试和TTA配置
 evaluation:

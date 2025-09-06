@@ -4,3 +4,4 @@ venv/
 tests/outputs/
 __pycache__/
 logs/
+models/facebook/

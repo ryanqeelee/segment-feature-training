@@ -391,7 +391,8 @@ class CombinedSegmentationLoss(nn.Module):
     def forward(self, 
                 predictions: torch.Tensor, 
                 targets: torch.Tensor,
-                return_components: bool = False) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
+                return_components: bool = False,
+                **kwargs) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         """
         计算组合损失
         
@@ -403,6 +404,11 @@ class CombinedSegmentationLoss(nn.Module):
         Returns:
             总损失值 或 包含各组件损失的字典
         """
+        # 兼容调用方：将 return_individual_losses 作为别名映射到 return_components
+        if 'return_individual_losses' in kwargs:
+            ril = kwargs.get('return_individual_losses')
+            if isinstance(ril, bool):
+                return_components = return_components or ril
         # 处理辅助预测（用于训练时的辅助损失）
         if isinstance(predictions, (tuple, list)):
             main_pred, aux_pred = predictions[0], predictions[1]

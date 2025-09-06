@@ -401,7 +401,7 @@ class SegmentationModelFactory:
     """Factory class for creating different model configurations"""
     
     @staticmethod
-    def create_legacy_training_model(num_classes: int = 62) -> DINOv3SegmentationModel:
+    def create_legacy_training_model(num_classes: int = 61, **kwargs) -> DINOv3SegmentationModel:
         """
         Create legacy progressive fine-tuning model (DEPRECATED)
         
@@ -439,7 +439,7 @@ class SegmentationModelFactory:
         )
     
     @staticmethod
-    def create_pure_linear_probing_model(num_classes: int = 62) -> DINOv3SegmentationModel:
+    def create_pure_linear_probing_model(num_classes: int = 61, **kwargs) -> DINOv3SegmentationModel:
         """
         Create Pure Linear Probing model (Official DINOv3 Best Practice)
         
@@ -480,12 +480,11 @@ class SegmentationModelFactory:
             'fpn_channels': 256,
             'num_classes': num_classes,
             'ppm_channels': 512,
-            'dropout_rate': 0.15,            # 增加dropout防止过拟合
-            'use_auxiliary_head': False      # 简化架构
+            'dropout_rate': 0.15            # 增加dropout防止过拟合
         }
         
         # Extract cache configuration from kwargs
-        cache_config = kwargs.get('cache_config', {
+        cache_config = (kwargs or {}).get('cache_config', {
             'max_cache_size': 1500,  # Larger cache for Pure Linear Probing
             'memory_threshold_gb': 6.0,  # Higher threshold for training
             'enable_monitoring': True
@@ -507,7 +506,7 @@ class SegmentationModelFactory:
 
 # Simplified factory function - Pure Linear Probing focused
 def create_segmentation_model(model_type: str = "pure_linear_probing", 
-                            num_classes: int = 62,
+                            num_classes: int = 61,
                             **kwargs) -> DINOv3SegmentationModel:
     """
     🔥 SIMPLIFIED: Create DINOv3 segmentation model using best practices

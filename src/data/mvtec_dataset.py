@@ -283,7 +283,12 @@ class MVTecD2SDataset(Dataset):
                 # Albumentations format
                 transformed = self.transforms(image=image, mask=mask)
                 item['image'] = transformed['image']
-                item['mask'] = transformed['mask']
+                # Ensure target dtype Long for CrossEntropy
+                m = transformed['mask']
+                try:
+                    item['mask'] = m.long() if hasattr(m, 'long') else torch.from_numpy(m).long()
+                except Exception:
+                    item['mask'] = torch.as_tensor(m, dtype=torch.long)
             else:
                 # Default: resize to target size and convert to tensor
                 image_resized = cv2.resize(image, self.image_size[::-1])  # (W, H)
@@ -494,11 +499,11 @@ def create_mvtec_dataloaders(
     Returns:
         (train_loader, val_loader)
     """
-    # Sanitize dataset kwargs (remove loader-only keys)
-    sanitized_kwargs = {k: v for k, v in dataset_kwargs.items() if k not in {
-        'val_batch_size', 'batch_size', 'num_workers', 'distributed', 'dataset_path',
-        'shuffle', 'pin_memory'
-    }}
+    # Sanitize dataset kwargs: only allow ctor-supported keys
+    allowed_dataset_keys = {
+        'num_classes', 'return_polygons', 'min_area'
+    }
+    sanitized_kwargs = {k: v for k, v in dataset_kwargs.items() if k in allowed_dataset_keys}
 
     # Train loader
     train_loader = create_mvtec_dataloader(

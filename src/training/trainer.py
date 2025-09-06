@@ -89,7 +89,7 @@ class TrainingConfig:
                  log_dir: str = './logs',
                  
                  # Model specific
-                 num_classes: int = 62,
+                 num_classes: int = 61,
                  input_size: int = 640,
                  
                  # Loss configuration
@@ -216,7 +216,18 @@ class SegmentationTrainer:
     def _setup_metrics(self):
         """Initialize evaluation metrics"""
         self.metrics = create_metrics(**self.config.metrics_config)
-        logger.info(f"Metrics initialized: {len(self.metrics.metrics)} metrics")
+        # 兼容不同实现：尝试读取内部列表，否则打印类型名
+        num_metrics = None
+        try:
+            inner = getattr(self.metrics, 'metrics', None)
+            if inner is not None:
+                num_metrics = len(inner)
+        except Exception:
+            num_metrics = None
+        if num_metrics is None:
+            logger.info(f"Metrics initialized: {type(self.metrics).__name__}")
+        else:
+            logger.info(f"Metrics initialized: {num_metrics} metrics")
     
     def _setup_optimizer(self):
         """Initialize optimizer with parameter groups"""
@@ -387,8 +398,8 @@ class SegmentationTrainer:
                 with autocast():
                     main_logits, aux_logits = self.model(images, return_aux=True)
                     loss_dict = self.criterion(
-                        main_logits, aux_logits, masks,
-                        return_individual_losses=True
+                        (main_logits, aux_logits), masks,
+                        return_components=True
                     )
                     total_loss = loss_dict['total_loss']
                     # Scale loss for gradient accumulation
@@ -396,8 +407,8 @@ class SegmentationTrainer:
             else:
                 main_logits, aux_logits = self.model(images, return_aux=True)
                 loss_dict = self.criterion(
-                    main_logits, aux_logits, masks,
-                    return_individual_losses=True
+                    (main_logits, aux_logits), masks,
+                    return_components=True
                 )
                 total_loss = loss_dict['total_loss']
                 total_loss = total_loss / self.config.gradient_accumulation_steps
@@ -730,7 +741,7 @@ class TrainingUtils:
     @staticmethod
     def estimate_memory_usage(batch_size: int, 
                             input_size: int = 640, 
-                            num_classes: int = 62,
+                            num_classes: int = 61,
                             mixed_precision: bool = True) -> Dict[str, float]:
         """Estimate GPU memory usage for training"""
         # Base calculations for float32
