@@ -33,7 +33,7 @@ from models.instance.model import InstanceSegModel
 from data.mvtec_instance_dataset import create_instance_dataloaders
 from training.instance_trainer import InstanceTrainer
 from utils.logging_utils import setup_training_logger
-from utils.checkpoint_utils import CheckpointManager
+# Avoid ambiguity between two different checkpoint managers; use local simple save/load below
 from utils.security import load_config_securely, SecurityError
 
 # Suppress warnings for cleaner output
@@ -466,7 +466,73 @@ def run_training(args, config: Dict[str, Any]):
             coco_gt = COCO(str(Path(args.dataset_path) / 'annotations' / 'instances_val.json'))
             epochs = args.epochs or config.get('training', {}).get('epochs', 10)
             eval_every = config.get('training', {}).get('eval_every_epochs', 0)
-            for epoch in range(epochs):
+            # Checkpoint setup
+            training_cfg = config.get('training', {})
+            save_every = training_cfg.get('save_every_epochs', 1)
+            keep_last = training_cfg.get('keep_last_n_checkpoints', 3)
+            checkpoint_dir = Path(args.checkpoint_dir)
+            checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            import shutil, glob, json as _json
+
+            def _list_ckpts():
+                files = sorted(checkpoint_dir.glob('checkpoint_epoch_*.pth'))
+                return files
+
+            def _cleanup_old():
+                files = _list_ckpts()
+                if keep_last and isinstance(keep_last, int) and keep_last > 0 and len(files) > keep_last:
+                    for f in files[:-keep_last]:
+                        try:
+                            f.unlink()
+                        except Exception:
+                            pass
+
+            def _save_ckpt(epoch_num: int, metrics: Dict[str, float], is_best: bool = False):
+                ckpt = {
+                    'epoch': epoch_num,
+                    'model_state_dict': model.state_dict(),
+                    'optimizer_state_dict': trainer.optimizer.state_dict(),
+                    'scheduler_state_dict': None,
+                    'metrics': metrics or {},
+                    'config': config,
+                }
+                path = checkpoint_dir / f'checkpoint_epoch_{epoch_num:04d}.pth'
+                torch.save(ckpt, path)
+                if is_best:
+                    best_path = checkpoint_dir / 'best_model.pth'
+                    shutil.copy2(path, best_path)
+                    with open(checkpoint_dir / 'best_model_info.json', 'w') as f:
+                        _json.dump({'epoch': epoch_num, 'metrics': metrics or {}}, f, indent=2)
+                _cleanup_old()
+            # Resume if requested
+            start_epoch = 0
+            best_map = float('-inf')
+            if args.resume:
+                try:
+                    ckpt_path = args.resume
+                    if ckpt_path == 'latest':
+                        files = _list_ckpts()
+                        ckpt_path = str(files[-1]) if files else None
+                        if not ckpt_path:
+                            logger.warning("No latest checkpoint found; starting from scratch")
+                    if ckpt_path:
+                        loaded = torch.load(ckpt_path, map_location='cpu')
+                        if isinstance(loaded, dict) and ('model_state_dict' in loaded):
+                            model.load_state_dict(loaded['model_state_dict'], strict=False)
+                            if 'optimizer_state_dict' in loaded and loaded['optimizer_state_dict']:
+                                try:
+                                    trainer.optimizer.load_state_dict(loaded['optimizer_state_dict'])
+                                except Exception as e:
+                                    logger.warning(f"Failed to load optimizer state: {e}")
+                            start_epoch = int(loaded.get('epoch', 0))
+                            best_map = float(loaded.get('metrics', {}).get('mAP', best_map))
+                            logger.info(f"Resumed from {ckpt_path} @ epoch {start_epoch}")
+                except Exception as e:
+                    logger.warning(f"Resume failed ({e}); starting from scratch")
+                    start_epoch = 0
+                    best_map = float('-inf')
+
+            for epoch in range(start_epoch, epochs):
                 train_metrics = trainer.train_one_epoch(train_loader, epoch)
                 history.setdefault('train_loss', []).append(train_metrics['loss'])
                 logger.info(f"Epoch {epoch+1}/{epochs} - Train Loss: {train_metrics['loss']:.4f}")
@@ -490,6 +556,34 @@ def run_training(args, config: Dict[str, Any]):
                     history.setdefault('val_AP75', []).append(metrics['AP75'])
                     if 'mAR' in metrics:
                         history.setdefault('val_mAR', []).append(metrics['mAR'])
+                    # Save checkpoint on validation epochs and update best model
+                    try:
+                        is_best = metrics.get('mAP', -1.0) > best_map
+                        if is_best:
+                            best_map = metrics['mAP']
+                        _save_ckpt(epoch + 1, {
+                            'mAP': float(metrics.get('mAP', 0.0)),
+                            'AP50': float(metrics.get('AP50', 0.0)),
+                            'AP75': float(metrics.get('AP75', 0.0)),
+                            'mAR': float(metrics.get('mAR', 0.0)),
+                            'train_loss': float(train_metrics.get('loss', 0.0)),
+                        }, is_best=is_best)
+                    except Exception as e:
+                        logger.warning(f"Checkpoint save failed at epoch {epoch+1}: {e}")
+                # Periodic save even if not validated this epoch
+                elif isinstance(save_every, int) and save_every > 0 and (epoch + 1) % save_every == 0:
+                    try:
+                        _save_ckpt(epoch + 1, { 'train_loss': float(train_metrics.get('loss', 0.0)) }, is_best=False)
+                    except Exception as e:
+                        logger.warning(f"Periodic checkpoint save failed at epoch {epoch+1}: {e}")
+            # Ensure final checkpoint is saved
+            try:
+                _save_ckpt(epochs, {
+                    'train_loss': float(history['train_loss'][-1]) if history.get('train_loss') else 0.0,
+                    'mAP': float(history['val_mAP'][-1]) if history.get('val_mAP') else 0.0,
+                }, is_best=False)
+            except Exception as e:
+                logger.warning(f"Final checkpoint save failed: {e}")
             training_history = history
         else:
             training_history = trainer.train(
