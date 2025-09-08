@@ -40,13 +40,12 @@ class InstanceLoss(nn.Module):
             if pred_ml.shape[-2:] != gt_masks.shape[-2:]:
                 pred_ml = torch.nn.functional.interpolate(pred_ml.unsqueeze(0), size=gt_masks.shape[-2:], mode='bilinear', align_corners=False).squeeze(0)
             pred_probs = torch.sigmoid(pred_ml)  # [Q,H,W]
-            # Compute IoU matrix between binarized preds and GT
-            bin_preds = (pred_probs > 0.5).float()
+            # Compute soft IoU matrix between predicted probabilities and GT masks
             ious = []
             for k in range(K):
                 g = gt_masks[k]
-                inter = (bin_preds * g).flatten(1).sum(dim=1)  # [Q]
-                union = bin_preds.flatten(1).sum(dim=1) + g.flatten().sum() - inter
+                inter = (pred_probs * g).flatten(1).sum(dim=1)  # [Q]
+                union = pred_probs.flatten(1).sum(dim=1) + g.flatten().sum() - inter
                 iou = torch.where(union>0, inter/torch.clamp_min(union, 1e-6), torch.zeros_like(inter))
                 ious.append(iou)
             iou_mat = torch.stack(ious, dim=0) if K>0 else torch.zeros(0, Q, device=mask_logits.device)
@@ -101,7 +100,8 @@ class InstanceTrainer:
         self.model.train()
         total_loss = 0.0
         steps = 0
-        for batch in tqdm(loader, desc=f"Train Epoch {epoch+1}", leave=False):
+        pbar = tqdm(loader, desc=f"Train Epoch {epoch+1}", leave=False)
+        for batch in pbar:
             images = batch['image'].to(self.device, non_blocking=True)
             masks_list = batch['masks']  # list of [K_i,H,W] tensors
             labels_list = batch['labels']  # list of [K_i] tensors
@@ -114,8 +114,11 @@ class InstanceTrainer:
             self.scaler.scale(loss).backward()
             self.scaler.step(self.optimizer)
             self.scaler.update()
-            total_loss += float(loss.detach().item())
+            step_loss = float(loss.detach().item())
+            total_loss += step_loss
             steps += 1
+            # per-step loss display
+            pbar.set_postfix({ 'loss': f"{step_loss:.4f}" }, refresh=False)
         return { 'loss': total_loss/max(steps,1) }
 
     def _to_coco_results(self, outputs: Dict[str, torch.Tensor], batch: Dict[str, Any], image_ids: List[int]) -> List[Dict[str, Any]]:
@@ -125,8 +128,11 @@ class InstanceTrainer:
         B, Q, h, w = mask_logits.shape
         for b in range(B):
             probs, cls_ids = class_probs[b].max(dim=-1)  # [Q]
-            # Upsample masks to image size
-            img_h, img_w = batch['image'].shape[-2:]
+            # Upsample masks to original image size for accurate COCO eval
+            if 'orig_size' in batch and isinstance(batch['orig_size'], list) and len(batch['orig_size']) > b:
+                img_h, img_w = batch['orig_size'][b]
+            else:
+                img_h, img_w = batch['image'].shape[-2:]
             ml = mask_logits[b]
             if (h, w) != (img_h, img_w):
                 ml = torch.nn.functional.interpolate(ml.unsqueeze(0), size=(img_h, img_w), mode='bilinear', align_corners=False).squeeze(0)
@@ -152,6 +158,7 @@ class InstanceTrainer:
     def validate(self, loader: DataLoader, coco_gt) -> Dict[str, float]:
         self.model.eval()
         all_results: List[Dict[str, Any]] = []
+        kept_counts: List[int] = []
         with torch.no_grad():
             for batch in tqdm(loader, desc="Validating", leave=False):
                 images = batch['image'].to(self.device, non_blocking=True)
@@ -159,6 +166,11 @@ class InstanceTrainer:
                 outputs = self.model(images)
                 res = self._to_coco_results(outputs, batch, image_ids)
                 all_results.extend(res)
+                # track kept predictions per image (rough estimate)
+                kept_counts.append(len(res) // max(len(image_ids), 1))
+        if len(kept_counts) > 0:
+            import logging
+            logging.getLogger('training').info(f"Validation: avg kept predictions per image ~ {sum(kept_counts)/len(kept_counts):.2f}")
         metrics = evaluate_coco_instance(coco_gt, all_results)
         return metrics
 

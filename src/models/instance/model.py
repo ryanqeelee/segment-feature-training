@@ -12,7 +12,7 @@ from .eomt_head import EoMTLiteHead
 class InstanceSegModel(nn.Module):
     def __init__(self,
                  head_type: str = 'mask2former',
-                 num_classes: int = 61,
+                 num_classes: int = 60,
                  num_queries: int = 100,
                  frozen_backbone: bool = True,
                  head_d_model: int = 256,

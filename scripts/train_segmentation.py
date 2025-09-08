@@ -40,13 +40,14 @@ from utils.security import load_config_securely, SecurityError
 warnings.filterwarnings('ignore', category=UserWarning)
 warnings.filterwarnings('ignore', category=FutureWarning)
 
-logger = logging.getLogger(__name__)
+# Route all script logs to the unified 'training' logger (writes to logs/training.log)
+logger = logging.getLogger('training')
 
 
 def parse_arguments():
     """Parse command line arguments"""
     parser = argparse.ArgumentParser(
-        description='Train DINOv3 + FPN + UPerNet Segmentation Model',
+        description='Train DINOv3 Instance Segmentation (Mask2Former/EoMT)',
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     
@@ -317,12 +318,10 @@ def create_dataloaders(config: Dict[str, Any], args):
         'distributed': args.distributed
     })
 
-    # Ensure dataset receives the correct number of object classes from config.
-    # Model num_classes typically includes background. Dataset expects object classes only.
+    # Instance segmentation: model/dataset use the same object class count (no background class)
     model_num_classes = model_config.get('num_classes')
     if isinstance(model_num_classes, int) and model_num_classes > 0:
-        dataset_object_classes = max(model_num_classes - 1, 1)
-        dataset_config.setdefault('num_classes', dataset_object_classes)
+        dataset_config.setdefault('num_classes', model_num_classes)
     
     logger.info(f"Creating data loaders from: {dataset_path}")
     
@@ -544,7 +543,7 @@ def main():
         distributed = setup_distributed_training(args)
         
         # Log startup information
-        logger.info(f"Starting DINOv3 + FPN + UPerNet training")
+        logger.info(f"Starting DINOv3 Instance Segmentation training")
         logger.info(f"Configuration: {args.config}")
         logger.info(f"Dataset: {args.dataset_path}")
         logger.info(f"Checkpoint dir: {args.checkpoint_dir}")

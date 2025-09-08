@@ -180,7 +180,8 @@ class MVTecInstanceDataset(Dataset):
             'masks': target_masks,
             'labels': target_labels,
             'image_id': image_id,
-            'catid_map': self.idx_to_catid
+            'catid_map': self.idx_to_catid,
+            'orig_size': (H, W)
         }
 
 
@@ -208,7 +209,8 @@ def create_instance_dataloader(data_root: str,
         image_id = [b['image_id'] for b in batch]
         # Preserve category id mapping for COCO eval
         cm = batch[0].get('catid_map', catid_map)
-        return {'image': images, 'masks': masks, 'labels': labels, 'image_id': image_id, 'catid_map': cm}
+        orig_size = [b.get('orig_size') for b in batch]
+        return {'image': images, 'masks': masks, 'labels': labels, 'image_id': image_id, 'catid_map': cm, 'orig_size': orig_size}
 
     return DataLoader(
         dataset,
