@@ -369,6 +369,12 @@ def create_training_controller(model, config: Dict[str, Any], args):
         param_groups = model.get_parameter_groups(base_lr)
         optimizer = torch.optim.AdamW(param_groups, lr=base_lr, weight_decay=training_config.get('weight_decay', 0.01))
         trainer = InstanceTrainer(model, optimizer, torch.device(training_config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu')))
+        # Configure gradient clipping from config if provided
+        if 'gradient_clipping' in training_config:
+            try:
+                trainer.max_grad_norm = float(training_config.get('gradient_clipping', 0.0))
+            except Exception:
+                trainer.max_grad_norm = None
     else:
         trainer = create_trainer(model, training_config)
     

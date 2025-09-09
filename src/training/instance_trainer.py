@@ -95,6 +95,8 @@ class InstanceTrainer:
         self.device = device
         self.scaler = scaler or GradScaler(enabled=True)
         self.criterion = InstanceLoss()
+        # Optional: set by external controller if available
+        self.max_grad_norm: Optional[float] = None
 
     def train_one_epoch(self, loader: DataLoader, epoch: int) -> Dict[str, float]:
         self.model.train()
@@ -111,7 +113,18 @@ class InstanceTrainer:
             with autocast(enabled=True):
                 outputs = self.model(images)
                 loss = self.criterion(outputs['class_logits'], outputs['mask_logits'], targets)
+            # NaN/Inf guard
+            if not torch.isfinite(loss):
+                import logging
+                logging.getLogger('training').warning("Non-finite loss encountered; skipping step")
+                self.optimizer.zero_grad(set_to_none=True)
+                continue
             self.scaler.scale(loss).backward()
+            # Unscale immediately after backward
+            self.scaler.unscale_(self.optimizer)
+            # Gradient clipping if configured
+            if self.max_grad_norm is not None and self.max_grad_norm > 0:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=float(self.max_grad_norm))
             self.scaler.step(self.optimizer)
             self.scaler.update()
             step_loss = float(loss.detach().item())
@@ -146,10 +159,13 @@ class InstanceTrainer:
                     continue
                 rle = mask_encode(np.asfortranarray(m))
                 rle['counts'] = rle['counts'].decode('ascii')
+                # Robust category id mapping: support both 'catid_map' and 'idx_to_catid'
+                cat_map = batch.get('catid_map') or batch.get('idx_to_catid') or {}
+                cls_idx = int(cls_ids[q].cpu().item())
                 results.append({
                     'image_id': int(image_ids[b]),
                     # Map class index back to COCO category id if provided in batch
-                    'category_id': int(batch.get('catid_map', {}).get(int(cls_ids[q].cpu().item()), int(cls_ids[q].cpu().item()))),
+                    'category_id': int(cat_map.get(cls_idx, cls_idx)),
                     'segmentation': rle,
                     'score': score
                 })
