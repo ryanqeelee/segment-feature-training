@@ -1,13 +1,13 @@
-# EoMT Production Configuration
+# EoMT Production Configuration with Multi-Layer Features
 # High-performance production training configuration
-# Suitable for high-end GPU environments
+# Now includes multi-layer DINOv3 feature fusion for optimal performance
 
 model:
   type: instance_eomt
   num_classes: 60
   num_queries: 200                 # Paper standard for best accuracy
   input_size: 640
-  # Note: Using frozen DINOv3 backbone - all layers permanently frozen for linear probing
+  # Multi-layer DINOv3 backbone with progressive fusion [2,5,8,11]
   
   # Production training settings
   mask_annealing_epochs: 80        # Longer annealing period
@@ -51,11 +51,11 @@ training:
   lr_scheduler: cosine_warmup
   min_lr_ratio: 0.005              # Very low minimum LR
   
-  # Production loss weights
+  # Optimized loss weights for multi-layer features
   loss_weights:
     loss_ce: 2.0
     loss_mask: 5.0
-    loss_dice: 2.0
+    loss_dice: 3.0                 # Slightly higher for better boundary
   
   matcher_weights:
     class_cost: 2.0
@@ -106,3 +106,10 @@ inference:
   confidence_threshold: 0.05
   nms_threshold: 0.5
   max_predictions_per_image: 100
+
+# Instance feature extraction settings
+instance_features:
+  enabled: true                    # Enable instance feature extraction
+  confidence_threshold: 0.3        # Threshold for feature extraction
+  feature_dim: 768                 # DINOv3 feature dimension
+  pooling_method: "mask_pooling"   # Mask-based pooling method

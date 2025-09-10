@@ -68,20 +68,45 @@ class TrueEoMTModel(nn.Module):
         self.num_classes = self.config.num_classes
         self.num_queries = self.config.num_queries
         
-        # Initialize backbone with existing frozen backbone
-        # Use the same pattern as existing codebase
+        # Initialize backbone with multi-layer feature extraction
         try:
             from ..dinov3_frozen_backbone import DINOv3FrozenBackbone
             self.backbone = DINOv3FrozenBackbone(
                 model_name='dinov3_vitb16',
-                extract_layers=[11],  # Use final layer only for encoder-only
+                extract_layers=[2, 5, 8, 11],  # Multi-layer features for best performance
                 input_size=self.config.input_size
             )
             self.d_model = 768  # DINOv3-B dimension
-            logger.info(f"Loaded frozen DINOv3 backbone (dinov3_vitb16) for linear probing")
+            logger.info(f"Loaded frozen DINOv3 backbone with multi-layer features [2,5,8,11]")
         except ImportError:
             logger.error("DINOv3FrozenBackbone not available. Cannot create working EoMT model.")
             raise ImportError("DINOv3FrozenBackbone is required for EoMT")
+            
+        # Multi-layer feature fusion (progressive strategy - best performance)
+        self.layer_weights = nn.Parameter(torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=torch.float32))
+        self.feature_fusion = nn.ModuleList([
+            # Stage 1: Layer2 + Layer5 
+            nn.Sequential(
+                nn.Linear(self.d_model * 2, self.d_model),
+                nn.LayerNorm(self.d_model),
+                nn.ReLU(),
+                nn.Dropout(0.1)
+            ),
+            # Stage 2: Stage1 + Layer8
+            nn.Sequential(
+                nn.Linear(self.d_model * 2, self.d_model),
+                nn.LayerNorm(self.d_model),
+                nn.ReLU(),
+                nn.Dropout(0.1)
+            ),
+            # Stage 3: Stage2 + Layer11
+            nn.Sequential(
+                nn.Linear(self.d_model * 2, self.d_model),
+                nn.LayerNorm(self.d_model),
+                nn.ReLU(),
+                nn.Dropout(0.1)
+            )
+        ])
             
         # Learned Object Queries (200 as per paper)
         self.query_embed = nn.Parameter(torch.randn(self.num_queries, self.d_model) * 0.02)
@@ -164,23 +189,20 @@ class TrueEoMTModel(nn.Module):
         """
         B = images.shape[0]
         
-        # 1. Extract DINOv3 features
-        backbone_features = self.backbone(images)  # List[Tensor]
-        spatial_feature_maps = backbone_features[0]  # [B, 768, H//16, W//16]
+        # 1. Extract multi-layer DINOv3 features
+        backbone_features = self.backbone(images)  # List[Tensor] - [layer2, layer5, layer8, layer11]
         
-        # Reshape to sequence format for attention
-        B, C, H, W = spatial_feature_maps.shape
-        spatial_features = spatial_feature_maps.flatten(2).transpose(1, 2)  # [B, H*W, 768]
+        # 2. Progressive multi-layer feature fusion
+        fused_features = self._fuse_multilayer_features(backbone_features)  # [B, H*W, 768]
         
         # 2. Prepare query tokens for each batch
         query_tokens = self.query_embed.unsqueeze(0).expand(B, -1, -1)  # [B, 200, 768]
         
-        # 3. Cross-attention: Queries attend to spatial features (encoder-only style)
-        # This is the key insight: let queries extract information from image features
+        # 3. Cross-attention: Queries attend to fused multi-layer features
         attended_queries, _ = self.cross_attention(
             query=query_tokens,
-            key=spatial_features,
-            value=spatial_features
+            key=fused_features,
+            value=fused_features
         )
         
         # 4. Add residual connection and normalize
@@ -201,7 +223,8 @@ class TrueEoMTModel(nn.Module):
         # 7. Generate masks via attention between queries and spatial features
         mask_embeddings = self.mask_head(query_features)  # [B, 200, 256]
         
-        # Project spatial features to same dimension
+        # Use highest-level spatial features for mask generation
+        spatial_feature_maps = backbone_features[-1]  # [B, 768, H//16, W//16] - Layer 11
         spatial_projected = self.spatial_proj(spatial_feature_maps)  # [B, 256, H, W]
         
         # Compute mask logits via dot product attention
@@ -293,6 +316,118 @@ class TrueEoMTModel(nn.Module):
         )
         
         return loss
+    
+    def _fuse_multilayer_features(self, backbone_features: List[torch.Tensor]) -> torch.Tensor:
+        """
+        Progressive multi-layer feature fusion
+        
+        Args:
+            backbone_features: [layer2, layer5, layer8, layer11] features
+            
+        Returns:
+            Fused features: [B, H*W, 768]
+        """
+        # Ensure all features have same spatial size (use layer11 as reference)
+        target_shape = backbone_features[-1].shape[-2:]
+        aligned_features = []
+        
+        for feat in backbone_features:
+            if feat.shape[-2:] != target_shape:
+                feat = F.interpolate(feat, size=target_shape, mode='bilinear', align_corners=False)
+            # Convert to sequence format
+            feat_seq = feat.flatten(2).transpose(1, 2)  # [B, H*W, 768]
+            aligned_features.append(feat_seq)
+        
+        # Progressive fusion: Stage 1 (Layer2 + Layer5)
+        stage1_input = torch.cat([aligned_features[0], aligned_features[1]], dim=-1)  # [B, H*W, 1536]
+        stage1_output = self.feature_fusion[0](stage1_input)  # [B, H*W, 768]
+        
+        # Stage 2: Stage1 + Layer8
+        stage2_input = torch.cat([stage1_output, aligned_features[2]], dim=-1)  # [B, H*W, 1536]
+        stage2_output = self.feature_fusion[1](stage2_input)  # [B, H*W, 768]
+        
+        # Stage 3: Stage2 + Layer11  
+        stage3_input = torch.cat([stage2_output, aligned_features[3]], dim=-1)  # [B, H*W, 1536]
+        final_output = self.feature_fusion[2](stage3_input)  # [B, H*W, 768]
+        
+        return final_output
+    
+    def extract_instance_features(
+        self,
+        images: torch.Tensor,
+        predictions: Dict[str, torch.Tensor],
+        confidence_threshold: float = 0.5
+    ) -> List[torch.Tensor]:
+        """
+        Extract features for each segmented instance
+        
+        Args:
+            images: [B, 3, H, W] input images
+            predictions: Model predictions with 'class_logits' and 'mask_logits'
+            confidence_threshold: Confidence threshold for valid instances
+            
+        Returns:
+            List of instance features [768-dim tensor per instance]
+        """
+        with torch.no_grad():
+            # Get multi-layer backbone features
+            backbone_features = self.backbone(images)
+            
+            # Get prediction results
+            class_probs = F.softmax(predictions['class_logits'], dim=-1)  # [B, 200, num_classes+1]
+            mask_probs = torch.sigmoid(predictions['mask_logits'])  # [B, 200, H, W]
+            
+            instance_features = []
+            
+            for b in range(images.shape[0]):
+                # Filter high-confidence instances
+                max_probs, predicted_classes = class_probs[b].max(dim=-1)
+                valid_instances = (max_probs > confidence_threshold) & (predicted_classes < self.num_classes)
+                
+                if not valid_instances.any():
+                    continue
+                    
+                for instance_idx in valid_instances.nonzero(as_tuple=True)[0]:
+                    # Get instance mask
+                    instance_mask = mask_probs[b, instance_idx]  # [H, W]
+                    
+                    # Extract features from each layer using mask pooling
+                    layer_features = []
+                    for layer_feat in backbone_features:
+                        # Resize mask to match feature resolution
+                        feat_h, feat_w = layer_feat.shape[-2:]
+                        if instance_mask.shape != (feat_h, feat_w):
+                            mask_resized = F.interpolate(
+                                instance_mask.unsqueeze(0).unsqueeze(0),
+                                size=(feat_h, feat_w),
+                                mode='bilinear',
+                                align_corners=False
+                            ).squeeze()
+                        else:
+                            mask_resized = instance_mask
+                        
+                        # Mask pooling: weighted average of features
+                        masked_feat = layer_feat[b] * mask_resized.unsqueeze(0)  # [768, H, W]
+                        mask_sum = mask_resized.sum() + 1e-6
+                        pooled_feat = masked_feat.sum(dim=(-2, -1)) / mask_sum  # [768]
+                        layer_features.append(pooled_feat)
+                    
+                    # Progressive fusion of multi-layer features for this instance
+                    # Stage 1: Layer2 + Layer5
+                    stage1_input = torch.cat([layer_features[0], layer_features[1]], dim=0).unsqueeze(0)
+                    stage1_output = self.feature_fusion[0](stage1_input).squeeze(0)
+                    
+                    # Stage 2: Stage1 + Layer8
+                    stage2_input = torch.cat([stage1_output, layer_features[2]], dim=0).unsqueeze(0)
+                    stage2_output = self.feature_fusion[1](stage2_input).squeeze(0)
+                    
+                    # Stage 3: Stage2 + Layer11
+                    stage3_input = torch.cat([stage2_output, layer_features[3]], dim=0).unsqueeze(0)
+                    final_feat = self.feature_fusion[2](stage3_input).squeeze(0)  # [768]
+                    
+                    instance_features.append(final_feat)
+            
+            return instance_features
     
     def _compute_mask_losses(self, outputs, targets, indices):
         """Mask BCE and Dice losses"""
