@@ -7,7 +7,7 @@ model:
   num_classes: 60
   num_queries: 200              # Paper standard (not 100!)
   input_size: 640
-  unfreeze_backbone_layers: 2   # Unfreeze last 2 backbone layers
+  # Note: Using frozen DINOv3 backbone - all layers permanently frozen for linear probing
   
   # Training settings
   mask_threshold: 0.5

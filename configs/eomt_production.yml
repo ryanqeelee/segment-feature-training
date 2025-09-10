@@ -7,7 +7,7 @@ model:
   num_classes: 60
   num_queries: 200                 # Paper standard for best accuracy
   input_size: 640
-  unfreeze_backbone_layers: 2      # Unfreeze last 2 backbone layers
+  # Note: Using frozen DINOv3 backbone - all layers permanently frozen for linear probing
   
   # Production training settings
   mask_annealing_epochs: 80        # Longer annealing period
