@@ -149,25 +149,65 @@ class InstanceTrainer:
             ml = mask_logits[b]
             if (h, w) != (img_h, img_w):
                 ml = torch.nn.functional.interpolate(ml.unsqueeze(0), size=(img_h, img_w), mode='bilinear', align_corners=False).squeeze(0)
-            masks = (torch.sigmoid(ml) > 0.3).float().cpu().numpy()  # [Q,H,W]
-            for q in range(Q):
-                score = float(probs[q].cpu().item())
-                if score < 0.01:
+            sigm = torch.sigmoid(ml)  # [Q,H,W]
+            # Filtering parameters (tighter for precision)
+            score_thresh = 0.30
+            top_k = min(100, Q)
+            mask_bin_thresh = 0.30
+            min_area_ratio = 0.0005  # drop extremely tiny masks
+
+            # Rank queries by classification confidence
+            scores = probs
+            top_idx = torch.topk(scores, k=top_k).indices.tolist()
+
+            kept_masks: List[np.ndarray] = []
+            kept_cats: List[int] = []
+            kept_scores: List[float] = []
+
+            # Precompute binary masks lazily per query when needed
+            for q in top_idx:
+                score = float(scores[q].cpu().item())
+                if score < score_thresh:
                     continue
-                m = masks[q].astype(np.uint8)
-                if m.sum() == 0:
+                m = (sigm[q] > mask_bin_thresh).float().cpu().numpy().astype(np.uint8)
+                area = int(m.sum())
+                if area == 0:
                     continue
-                rle = mask_encode(np.asfortranarray(m))
-                rle['counts'] = rle['counts'].decode('ascii')
+                if area / float(img_h * img_w) < min_area_ratio:
+                    continue
                 # Robust category id mapping: support both 'catid_map' and 'idx_to_catid'
                 cat_map = batch.get('catid_map') or batch.get('idx_to_catid') or {}
                 cls_idx = int(cls_ids[q].cpu().item())
+                cat_id = int(cat_map.get(cls_idx, cls_idx))
+                # Simple same-class mask NMS by IoU
+                suppress = False
+                for i in range(len(kept_masks)):
+                    if kept_cats[i] != cat_id:
+                        continue
+                    inter = (kept_masks[i] & m).sum()
+                    if inter == 0:
+                        continue
+                    union = kept_masks[i].sum() + m.sum() - inter
+                    iou = inter / max(union, 1)
+                    if iou > 0.7:
+                        suppress = True
+                        break
+                if suppress:
+                    continue
+                # keep
+                kept_masks.append(m)
+                kept_cats.append(cat_id)
+                kept_scores.append(score)
+
+            # Encode kept masks
+            for m, cat_id, score in zip(kept_masks, kept_cats, kept_scores):
+                rle = mask_encode(np.asfortranarray(m))
+                rle['counts'] = rle['counts'].decode('ascii')
                 results.append({
                     'image_id': int(image_ids[b]),
-                    # Map class index back to COCO category id if provided in batch
-                    'category_id': int(cat_map.get(cls_idx, cls_idx)),
+                    'category_id': cat_id,
                     'segmentation': rle,
-                    'score': score
+                    'score': float(score)
                 })
         return results
 
