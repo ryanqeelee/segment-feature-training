@@ -1,0 +1,94 @@
+# EoMT Optimized Configuration
+# Streamlined configuration for the optimized EoMT implementation
+
+# Model configuration
+model:
+  type: instance_eomt
+  num_classes: 60
+  num_queries: 200              # Paper standard (not 100!)
+  input_size: 640
+  unfreeze_backbone_layers: 2   # Unfreeze last 2 backbone layers
+  
+  # Training settings
+  mask_threshold: 0.5
+  focal_alpha: 0.25
+  focal_gamma: 2.0
+  
+  # Mask annealing
+  mask_annealing_epochs: 50
+  mask_annealing_start: 0.8
+  mask_annealing_end: 0.3
+  
+  # Performance
+  enable_mixed_precision: true
+  dropout: 0.1
+
+# Dataset configuration
+dataset:
+  dataset_path: ./dataset/mvtec-d2s
+  batch_size: 8
+  num_workers: 8
+  image_size: [640, 640]
+  distributed: false
+  
+  # Data augmentation
+  augmentation:
+    horizontal_flip: 0.5
+    vertical_flip: 0.0
+    rotation: 15
+    scale_range: [0.8, 1.2]
+    color_jitter: 0.1
+
+# Training configuration
+training:
+  epochs: 100
+  learning_rate: 1e-4
+  weight_decay: 0.05
+  gradient_clipping: 1.0
+  
+  # Mixed precision and optimization
+  use_mixed_precision: true
+  accumulation_steps: 2  # Effective batch_size = 8 * 2 = 16
+  
+  # Learning rate scheduling
+  warmup_epochs: 5
+  lr_scheduler: cosine_warmup
+  min_lr_ratio: 0.01
+  
+  # Loss weights (Mask2Former standard)
+  loss_weights:
+    loss_ce: 2.0      # Classification loss
+    loss_mask: 5.0    # BCE mask loss
+    loss_dice: 2.0    # Dice loss
+  
+  # Hungarian matching weights
+  matcher_weights:
+    class_cost: 2.0
+    mask_cost: 5.0
+    dice_cost: 2.0
+  
+  # Evaluation and saving
+  eval_every_epochs: 1
+  save_every_epochs: 5
+  keep_last_n_checkpoints: 5
+  
+  # Early stopping
+  early_stopping_patience: 10
+
+# Paths
+paths:
+  checkpoint_dir: ./checkpoints/eomt_optimized
+  log_dir: ./logs/eomt_optimized
+
+# Logging
+logging:
+  log_dir: ./logs/eomt_optimized
+  tensorboard_dir: ./runs/eomt_optimized
+  log_interval: 50
+  log_level: INFO
+
+# System settings
+system:
+  device: cuda
+  seed: 42
+  deterministic: false  # Set true for reproducibility but impacts performance

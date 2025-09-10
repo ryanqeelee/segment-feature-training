@@ -1,12 +1,14 @@
 import torch
 import torch.nn as nn
 from typing import Dict, List, Optional
+import warnings
 
 from ..dinov3_frozen_backbone import DINOv3FrozenBackbone
 from ..fpn import create_fpn
 from .pixel_decoder import SimplePixelDecoder
 from .mask2former_head import Mask2FormerLiteHead
 from .eomt_head import EoMTLiteHead
+from .eomt_model import EoMTModel
 
 
 class InstanceSegModel(nn.Module):
@@ -18,6 +20,42 @@ class InstanceSegModel(nn.Module):
                  head_d_model: int = 256,
                  head_num_layers: int = 3):
         super().__init__()
+        
+        # 如果使用EoMT，重定向到真正的EoMT模型
+        if head_type == 'eomt':
+            warnings.warn(
+                "Using legacy InstanceSegModel with 'eomt' head_type is deprecated. "
+                "The model will be automatically upgraded to use the full EoMT implementation. "
+                "For full EoMT features, consider using ModelFactory.create_model() with UnifiedConfig.",
+                DeprecationWarning,
+                stacklevel=2
+            )
+            
+            # 使用模型工厂创建真正的EoMT模型
+            try:
+                from ..model_factory import LegacyModelFactory
+                eomt_model = LegacyModelFactory.create_instance_model(
+                    head_type=head_type,
+                    num_classes=num_classes,
+                    num_queries=num_queries,
+                    frozen_backbone=frozen_backbone,
+                    head_d_model=head_d_model,
+                    head_num_layers=head_num_layers
+                )
+                
+                # 复制EoMT模型的所有属性和方法到当前实例
+                self.__dict__.update(eomt_model.__dict__)
+                self.__class__ = eomt_model.__class__
+                return
+                
+            except Exception as e:
+                warnings.warn(
+                    f"Failed to create EoMT model: {e}. "
+                    "Falling back to legacy implementation with EoMTLiteHead.",
+                    UserWarning
+                )
+                # 继续使用原有的错误实现作为fallback
+        
         # backbone (frozen by default)
         self.backbone = DINOv3FrozenBackbone(
             model_name="dinov3_vitb16",
@@ -38,10 +76,8 @@ class InstanceSegModel(nn.Module):
         # Instance head
         if head_type == 'mask2former':
             self.head = Mask2FormerLiteHead(num_classes=num_classes, num_queries=num_queries, d_model=head_d_model, num_layers=head_num_layers, in_channels=256)
-        elif head_type == 'eomt':
-            self.head = EoMTLiteHead(num_classes=num_classes, num_queries=num_queries, d_model=head_d_model)
         else:
-            raise ValueError(f"Unknown head_type: {head_type}")
+            raise ValueError(f"Unknown head_type: {head_type}. Use 'mask2former' or switch to EoMTModel for EoMT support.")
 
         self.num_classes = num_classes
         self.num_queries = num_queries

@@ -273,25 +273,55 @@ def create_model_and_optimizer(config: Dict[str, Any], args, device):
     
     logger.info(f"Creating {model_type} model with {num_classes} classes")
     
-    # Create model (instance pipeline only)
-    head_type = 'mask2former' if model_type == 'instance_mask2former' else ('eomt' if model_type == 'instance_eomt' else 'mask2former')
-    head_cfg = model_config.get('head', {}) if isinstance(model_config.get('head', {}), dict) else {}
-    model = InstanceSegModel(
-        head_type=head_type,
-        num_classes=num_classes,
-        num_queries=model_config.get('num_queries', 100),
-        head_d_model=head_cfg.get('d_model', 256),
-        head_num_layers=head_cfg.get('num_layers', 3),
-    )
+    # Create model based on type
+    if model_type == 'instance_eomt':
+        # 使用真正的EoMT模型
+        from models.instance.eomt_unified import TrueEoMTModel as EoMTModel, EoMTConfig
+        
+        # 提取EoMT专用配置
+        eomt_config = EoMTConfig(
+            num_classes=num_classes,
+            num_queries=model_config.get('num_queries', 200),  # Paper standard
+            input_size=model_config.get('input_size', 640),
+            focal_alpha=model_config.get('focal_alpha', 0.25),
+            focal_gamma=model_config.get('focal_gamma', 2.0),
+        )
+        
+        model = EoMTModel(
+            config=eomt_config,
+            unfreeze_layers=model_config.get('unfreeze_backbone_layers', 2)
+        )
+        
+        logger.info("✅ Created EoMT model with full query injection")
+        
+    else:
+        # 使用标准InstanceSegModel（Mask2Former）
+        head_type = 'mask2former' if model_type == 'instance_mask2former' else 'mask2former'
+        head_cfg = model_config.get('head', {}) if isinstance(model_config.get('head', {}), dict) else {}
+        model = InstanceSegModel(
+            head_type=head_type,
+            num_classes=num_classes,
+            num_queries=model_config.get('num_queries', 100),
+            head_d_model=head_cfg.get('d_model', 256),
+            head_num_layers=head_cfg.get('num_layers', 3),
+        )
+        
+        logger.info("✅ Created Mask2Former model")
     
     # Move model to device
     model = model.to(device)
     
     # Get model info
     model_info = model.get_model_info()
-    logger.info(f"Model: {model_info['model_name']} v{model_info['version']}")
+    logger.info(f"Model: {model_info['model_name']} v{model_info.get('version', 'N/A')}")
     logger.info(f"Total parameters: {model_info['total_parameters'] / 1e6:.1f}M")
     logger.info(f"Trainable parameters: {model_info['trainable_parameters'] / 1e6:.1f}M")
+    
+    # EoMT专用信息
+    if model_type == 'instance_eomt':
+        logger.info(f"Query injection layers: {model_info.get('query_injection_layers', 'N/A')}")
+        logger.info(f"Mask annealing epochs: {model_info.get('mask_annealing_epochs', 'N/A')}")
+        logger.info(f"Backbone trainable params: {model_info.get('backbone_trainable_params', 0) / 1e6:.1f}M")
     
     # Setup distributed training if enabled
     if args.distributed:
@@ -362,13 +392,60 @@ def create_training_controller(model, config: Dict[str, Any], args):
         'device': 'cuda' if torch.cuda.is_available() and not args.no_cuda else 'cpu'
     })
     
+    device = torch.device(training_config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu'))
+    
     # Create trainer
     if args.model_type in ('instance_mask2former', 'instance_eomt'):
         # Simple AdamW with model parameter groups
         base_lr = training_config.get('learning_rate', 1e-4)
         param_groups = model.get_parameter_groups(base_lr)
         optimizer = torch.optim.AdamW(param_groups, lr=base_lr, weight_decay=training_config.get('weight_decay', 0.01))
-        trainer = InstanceTrainer(model, optimizer, torch.device(training_config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu')))
+        
+        # 使用EoMT专用训练器对于EoMT模型
+        if args.model_type == 'instance_eomt':
+            from training.eomt_trainer import EoMTTrainer
+            from training.eomt_scheduler import create_eomt_scheduler, create_eomt_lr_scheduler
+            from torch.cuda.amp import GradScaler
+            
+            # EoMT训练器特有配置
+            scaler = GradScaler(enabled=training_config.get('use_mixed_precision', True))
+            warmup_epochs = training_config.get('warmup_epochs', 5)
+            enable_mask_annealing = training_config.get('enable_mask_annealing', True)
+            epochs = args.epochs or training_config.get('epochs', 100)
+            
+            # 创建EoMT调度器
+            try:
+                eomt_scheduler = create_eomt_scheduler(config, epochs)
+                logger.info("✅ Created EoMT training scheduler")
+            except Exception as e:
+                logger.warning(f"Failed to create EoMT scheduler: {e}")
+                eomt_scheduler = None
+            
+            # 创建学习率调度器
+            try:
+                lr_scheduler = create_eomt_lr_scheduler(optimizer, config, epochs)
+                if lr_scheduler:
+                    logger.info(f"✅ Created LR scheduler: {type(lr_scheduler).__name__}")
+            except Exception as e:
+                logger.warning(f"Failed to create LR scheduler: {e}")
+                lr_scheduler = None
+            
+            trainer = EoMTTrainer(
+                model=model,
+                optimizer=optimizer,
+                device=device,
+                scaler=scaler,
+                enable_mask_annealing=enable_mask_annealing,
+                warmup_epochs=warmup_epochs,
+                scheduler=eomt_scheduler,
+                lr_scheduler=lr_scheduler
+            )
+            logger.info(f"Created EoMT specialized trainer (warmup: {warmup_epochs}, mask_annealing: {enable_mask_annealing})")
+        else:
+            # 标准实例训练器用于Mask2Former
+            trainer = InstanceTrainer(model, optimizer, device)
+            logger.info("Created standard instance trainer for Mask2Former")
+        
         # Configure gradient clipping from config if provided
         if 'gradient_clipping' in training_config:
             try:
@@ -464,10 +541,15 @@ def run_training(args, config: Dict[str, Any]):
     try:
         logger.info("🚀 Starting training process...")
         if args.model_type in ('instance_mask2former', 'instance_eomt'):
-            # Minimal training loop for instance trainer
+            # 专门的实例分割训练循环
             history = {'train_loss': []}
             device = torch.device('cuda' if torch.cuda.is_available() and not args.no_cuda else 'cpu')
             model.to(device)
+            
+            # 特殊处理EoMT训练器
+            is_eomt = args.model_type == 'instance_eomt'
+            if is_eomt:
+                logger.info("🔥 Using EoMT specialized training with query injection and mask annealing")
             from pycocotools.coco import COCO
             coco_gt = COCO(str(Path(args.dataset_path) / 'annotations' / 'instances_val.json'))
             epochs = args.epochs or config.get('training', {}).get('epochs', 10)
@@ -540,8 +622,34 @@ def run_training(args, config: Dict[str, Any]):
 
             for epoch in range(start_epoch, epochs):
                 train_metrics = trainer.train_one_epoch(train_loader, epoch)
-                history.setdefault('train_loss', []).append(train_metrics['loss'])
-                logger.info(f"Epoch {epoch+1}/{epochs} - Train Loss: {train_metrics['loss']:.4f}")
+                
+                # 记录基础训练损失
+                main_loss = train_metrics.get('total_loss', train_metrics.get('loss', 0.0))
+                history.setdefault('train_loss', []).append(main_loss)
+                
+                # EoMT专用日志记录
+                if is_eomt:
+                    eomt_log_parts = [f"Train Loss: {main_loss:.4f}"]
+                    
+                    # 记录各种损失组件
+                    for loss_key in ['loss_ce', 'loss_mask', 'loss_dice']:
+                        if loss_key in train_metrics:
+                            eomt_log_parts.append(f"{loss_key}: {train_metrics[loss_key]:.4f}")
+                    
+                    # 获取训练器状态信息
+                    try:
+                        trainer_info = trainer.get_model_info()
+                        if trainer_info.get('current_mask_threshold') is not None:
+                            eomt_log_parts.append(f"mask_thresh: {trainer_info['current_mask_threshold']:.3f}")
+                        if trainer_info.get('warmup_phase') is not None:
+                            phase = "warmup" if trainer_info['warmup_phase'] else "main"
+                            eomt_log_parts.append(f"phase: {phase}")
+                    except Exception:
+                        pass
+                    
+                    logger.info(f"Epoch {epoch+1}/{epochs} - " + " | ".join(eomt_log_parts))
+                else:
+                    logger.info(f"Epoch {epoch+1}/{epochs} - Train Loss: {main_loss:.4f}")
                 # Validation schedule: every eval_every epochs if >0, otherwise only final epoch
                 do_validate = (val_loader is not None) and (
                     (isinstance(eval_every, int) and eval_every > 0 and (epoch + 1) % eval_every == 0)
