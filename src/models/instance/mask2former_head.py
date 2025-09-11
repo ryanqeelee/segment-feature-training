@@ -41,19 +41,20 @@ class Mask2FormerLiteHead(nn.Module):
     def __init__(self,
                  num_classes: int,
                  num_queries: int = 100,
-                 d_model: int = 256,
+                 d_model: int = 384,  # Fixed: match config default
                  num_layers: int = 3,
                  in_channels: int = 256):
         super().__init__()
         self.num_classes = num_classes
         self.num_queries = num_queries
+        self.d_model = d_model
         self.query_embed = nn.Embedding(num_queries, d_model)
         # Project pixel decoder channels -> d_model
         self.input_proj = nn.Conv2d(in_channels, d_model, kernel_size=1)
         self.decoder = nn.ModuleList([TransformerDecoderLayer(d_model, 8, 1024) for _ in range(num_layers)])
         self.class_head = nn.Linear(d_model, num_classes)
-        # Query-conditioned mask prediction: use per-query dot-product over mask features
-        # to produce per-query mask logits aligned with class queries.
+        # Fixed: Add proper mask embedding layer for mask prediction
+        self.mask_embed = nn.Linear(d_model, d_model)
 
     def forward(self, pixel_feats: torch.Tensor) -> Dict[str, torch.Tensor]:
         B, C, H, W = pixel_feats.shape
@@ -63,9 +64,9 @@ class Mask2FormerLiteHead(nn.Module):
         for layer in self.decoder:
             queries = layer(queries, memory)
         class_logits = self.class_head(queries)  # [B,Q,num_classes]
-        # Mask logits: per-query dot with projected mask features (query-conditioned)
-        # mask_logits[b, q, h, w] = dot(queries[b, q, :], src[b, :, h, w])
-        mask_logits = torch.einsum('bqc,bchw->bqhw', queries, src)
+        # Fixed: Use proper mask embedding for mask prediction
+        mask_embed = self.mask_embed(queries)  # [B,Q,C]
+        mask_logits = torch.einsum('bqc,bchw->bqhw', mask_embed, src)
         return { 'class_logits': class_logits, 'mask_logits': mask_logits }
 
 

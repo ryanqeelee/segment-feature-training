@@ -81,7 +81,9 @@ class InstanceLoss(nn.Module):
             smooth = 1e-6
             inter = (probs * g_sel).sum(dim=(1,2))
             union = probs.sum(dim=(1,2)) + g_sel.sum(dim=(1,2))
-            dice = 1 - ((2*inter + smooth) / (union + smooth)).mean()
+            # Fixed: Compute dice loss per sample, then average
+            dice_per_sample = 1 - (2*inter + smooth) / (union + smooth)
+            dice = dice_per_sample.mean()
             total.append(self.cls_weight*cls + self.bce_weight*bce + self.dice_weight*dice)
         if len(total) == 0:
             return class_logits.sum() * 0
@@ -89,11 +91,12 @@ class InstanceLoss(nn.Module):
 
 
 class InstanceTrainer:
-    def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer, device: torch.device, scaler: Optional[GradScaler] = None):
+    def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer, device: torch.device, scaler: Optional[GradScaler] = None, scheduler=None):
         self.model = model
         self.optimizer = optimizer
         self.device = device
         self.scaler = scaler or GradScaler(enabled=True)
+        self.scheduler = scheduler  # Fixed: Add scheduler support
         self.criterion = InstanceLoss()
         # Optional: set by external controller if available
         self.max_grad_norm: Optional[float] = None
@@ -127,6 +130,11 @@ class InstanceTrainer:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=float(self.max_grad_norm))
             self.scaler.step(self.optimizer)
             self.scaler.update()
+            
+            # Fixed: Step scheduler if available
+            if self.scheduler is not None:
+                self.scheduler.step()
+            
             step_loss = float(loss.detach().item())
             total_loss += step_loss
             steps += 1
@@ -150,11 +158,11 @@ class InstanceTrainer:
             if (h, w) != (img_h, img_w):
                 ml = torch.nn.functional.interpolate(ml.unsqueeze(0), size=(img_h, img_w), mode='bilinear', align_corners=False).squeeze(0)
             sigm = torch.sigmoid(ml)  # [Q,H,W]
-            # Filtering parameters (tighter for precision)
-            score_thresh = 0.30
-            top_k = min(100, Q)
-            mask_bin_thresh = 0.30
-            min_area_ratio = 0.0005  # drop extremely tiny masks
+            # Fixed: Tighter filtering parameters for better precision
+            score_thresh = 0.5  # Increased from 0.30 to reduce noise
+            top_k = min(50, Q)  # Reduced from 100 to 50 for cleaner predictions
+            mask_bin_thresh = 0.5  # Increased from 0.30 for sharper masks
+            min_area_ratio = 0.001  # Increased from 0.0005 to filter tiny masks
 
             # Rank queries by classification confidence
             scores = probs

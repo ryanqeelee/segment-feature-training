@@ -368,7 +368,22 @@ def create_training_controller(model, config: Dict[str, Any], args):
         base_lr = training_config.get('learning_rate', 1e-4)
         param_groups = model.get_parameter_groups(base_lr)
         optimizer = torch.optim.AdamW(param_groups, lr=base_lr, weight_decay=training_config.get('weight_decay', 0.01))
-        trainer = InstanceTrainer(model, optimizer, torch.device(training_config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu')))
+        
+        # Fixed: Add learning rate scheduler with warmup
+        scheduler = None
+        if training_config.get('lr_scheduler') == 'cosine_with_warmup':
+            warmup_steps = training_config.get('warmup_steps', 1000)
+            total_steps = training_config.get('epochs', 80) * training_config.get('steps_per_epoch', 500)  # estimate
+            from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
+            
+            # Create warmup scheduler (linear from 0 to base_lr)
+            warmup_scheduler = LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=warmup_steps)
+            # Create cosine annealing scheduler
+            cosine_scheduler = CosineAnnealingLR(optimizer, T_max=total_steps - warmup_steps)
+            # Combine them
+            scheduler = SequentialLR(optimizer, schedulers=[warmup_scheduler, cosine_scheduler], milestones=[warmup_steps])
+        
+        trainer = InstanceTrainer(model, optimizer, torch.device(training_config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu')), scheduler=scheduler)
         # Configure gradient clipping from config if provided
         if 'gradient_clipping' in training_config:
             try:

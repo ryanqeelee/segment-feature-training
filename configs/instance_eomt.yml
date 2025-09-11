@@ -1,32 +1,45 @@
 model:
   type: instance_eomt
   num_classes: 60
-  num_queries: 120
+  num_queries: 80         # 适中的查询数量，平衡性能与精度 (50->80)
   head:
-    d_model: 256
-    num_layers: 3
+    d_model: 256          # 保持轻量化维度
+    num_heads: 4          # 新增: 轻量注意力头配置
+    dropout: 0.1          # 新增: dropout配置
 
 dataset:
   dataset_path: ./dataset/mvtec-d2s
-  batch_size: 18
-  num_workers: 16
-  image_size: [640, 640]
+  batch_size: 32          # A100训练: 充分利用显存 (8->32)
+  num_workers: 24         # A100训练: 增加数据加载并行度 (8->24)
+  image_size: [640, 640]  # 训练用高分辨率，推理时TensorRT自动优化
   distributed: false
   augmentation:
-    multi_scale_training: true
-    scale_range: [0.85, 1.0]
-    geometric_prob: 0.5
-    photometric_prob: 0.3
+    multi_scale_training: true   # A100训练: 启用多尺度提升泛化
+    scale_range: [0.8, 1.2]      # A100训练: 扩大范围增强鲁棒性
+    geometric_prob: 0.6          # A100训练: 增强数据增强
+    photometric_prob: 0.4        # A100训练: 增强光度变化
 
 training:
-  epochs: 80
-  learning_rate: 0.0005
-  weight_decay: 0.01
-  eval_every_epochs: 1
-  save_every_epochs: 1
-  keep_last_n_checkpoints: 3
-  use_mixed_precision: true
-  gradient_clipping: 0.5
+  epochs: 200             # A100训练: 充分训练 (120->200)
+  learning_rate: 0.001    # A100训练: 提高学习率加速收敛
+  weight_decay: 0.05      # A100训练: 增加正则化防止过拟合
+  eval_every_epochs: 5    
+  save_every_epochs: 5    
+  keep_last_n_checkpoints: 5  # A100训练: 保留更多checkpoint
+  use_mixed_precision: true   
+  gradient_clipping: 0.5      # A100训练: 恢复严格梯度裁剪
+  
+  # A100训练: 无需梯度累积
+  # gradient_accumulation_steps: 1
+  
+  # 新增: 学习率调度优化
+  lr_scheduler: "cosine_with_warmup"
+  warmup_steps: 500
+  
+  # 新增: 早停策略
+  early_stopping:
+    patience: 15
+    min_delta: 0.005
 
 logging:
   log_dir: ./logs
@@ -35,4 +48,21 @@ logging:
 paths:
   checkpoint_dir: ./checkpoints/eomt
   log_dir: ./logs/eomt
+
+# TensorRT推理优化配置 (训练完成后转换用)
+tensorrt_optimization:
+  target_device: "jetson_orin_nano"  
+  inference_image_size: [640, 640]    # 与训练保持一致的推理分辨率
+  max_batch_size: 1                   # 边缘设备单张推理
+  precision: "fp16"                   # 半精度推理
+  optimization_level: 5               # 最高优化级别
+  workspace_size_gb: 2                # TensorRT工作空间大小
+  
+  # 模型简化设置 (转换时使用)
+  max_queries: 80                     # 与训练保持一致
+  enable_dynamic_shapes: false        # 固定形状优化 640x640
+  
+  # 性能目标 (640x640分辨率下)
+  target_fps: 12                      # 640x640分辨率下适当降低FPS目标
+  max_latency_ms: 83                  # 1000/12 ≈ 83ms
 

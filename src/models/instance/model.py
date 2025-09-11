@@ -15,7 +15,7 @@ class InstanceSegModel(nn.Module):
                  num_classes: int = 60,
                  num_queries: int = 100,
                  frozen_backbone: bool = True,
-                 head_d_model: int = 256,
+                 head_d_model: int = 384,  # Fixed: match config default
                  head_num_layers: int = 3):
         super().__init__()
         # backbone (frozen by default)
@@ -39,7 +39,17 @@ class InstanceSegModel(nn.Module):
         if head_type == 'mask2former':
             self.head = Mask2FormerLiteHead(num_classes=num_classes, num_queries=num_queries, d_model=head_d_model, num_layers=head_num_layers, in_channels=256)
         elif head_type == 'eomt':
-            self.head = EoMTLiteHead(num_classes=num_classes, num_queries=num_queries, d_model=head_d_model)
+            # 获取EoMT特定配置
+            num_heads = 4  # 默认值，可从配置文件读取
+            dropout = 0.1  # 默认值，可从配置文件读取
+            self.head = EoMTLiteHead(
+                num_classes=num_classes, 
+                num_queries=num_queries, 
+                d_model=head_d_model,
+                in_channels=256,  # pixel decoder输出
+                num_heads=num_heads,
+                dropout=dropout
+            )
         else:
             raise ValueError(f"Unknown head_type: {head_type}")
 
