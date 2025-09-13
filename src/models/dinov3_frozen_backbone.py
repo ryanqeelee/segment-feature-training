@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Dict, List, Optional, Union, Tuple
 import warnings
+import os
 
 
 class DINOv3FrozenBackbone(nn.Module):
@@ -71,11 +72,20 @@ class DINOv3FrozenBackbone(nn.Module):
         import os
 
         # 1) 优先从本地 safetensors（HuggingFace 结构）加载
-        weights_dir = os.environ.get(
-            'DINOV3_LOCAL_WEIGHTS',
-            '/data3/projects/aipos_training/models/facebook/dinov3-vitb16-pretrain-lvd1689m'
-        )
-        if os.path.isdir(weights_dir) and os.path.isfile(os.path.join(weights_dir, 'model.safetensors')):
+        # 先检查当前机器的路径
+        local_paths = [
+            '/data3/projects/aipos_training/models/facebook/dinov3-vitb16-pretrain-lvd1689m',  # 服务器路径
+            '/Users/rui/projects/rongxun/aipos_training/models/facebook/dinov3-vitb16-pretrain-lvd1689m',  # 本地开发路径
+        ]
+        weights_dir = os.environ.get('DINOV3_LOCAL_WEIGHTS')
+        if not weights_dir:
+            # 找到第一个存在的路径
+            for path in local_paths:
+                if os.path.isdir(path):
+                    weights_dir = path
+                    break
+        
+        if weights_dir and os.path.isdir(weights_dir) and os.path.isfile(os.path.join(weights_dir, 'model.safetensors')):
             try:
                 from transformers import AutoModel
                 # 本地加载，不访问网络
@@ -124,7 +134,24 @@ class DINOv3FrozenBackbone(nn.Module):
                     print(f"⚠️  Failed to load from local repo '{repo_path}': {e}")
             # 若本地均失败，继续尝试 hub
 
-        # 3) 回退到 torch.hub 远程（需要外网或本地cache）
+        # 3) 尝试从 HuggingFace 加载 DINOv3
+        hf_token = os.environ.get('HUGGINGFACE_ACCESS_TOKEN')
+        if hf_token:
+            try:
+                from transformers import AutoModel, AutoImageProcessor
+                # 使用 transformers 库加载 DINOv3-vitB16
+                model_name = "facebook/dinov3-vitb16-pretrain-lvd1689m"
+                self.model = AutoModel.from_pretrained(
+                    model_name,
+                    token=hf_token
+                )
+                print(f"✅ Loaded DINOv3-vitB16 from HuggingFace with token")
+                self._backend = 'hf'
+                return
+            except Exception as e:
+                print(f"⚠️  Failed to load from HuggingFace: {e}")
+
+        # 4) 回退到 torch.hub 远程（需要外网或本地cache）
         try:
             self.model = torch.hub.load(
                 'facebookresearch/dinov3',

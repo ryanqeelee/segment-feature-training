@@ -274,7 +274,12 @@ def create_model_and_optimizer(config: Dict[str, Any], args, device):
     logger.info(f"Creating {model_type} model with {num_classes} classes")
     
     # Create model (instance pipeline only)
-    head_type = 'mask2former' if model_type == 'instance_mask2former' else ('eomt' if model_type == 'instance_eomt' else 'mask2former')
+    if model_type == 'instance_mask2former':
+        head_type = 'mask2former'
+    elif model_type == 'instance_eomt':
+        head_type = 'eomt'
+    else:
+        head_type = 'mask2former'
     head_cfg = model_config.get('head', {}) if isinstance(model_config.get('head', {}), dict) else {}
     model = InstanceSegModel(
         head_type=head_type,
