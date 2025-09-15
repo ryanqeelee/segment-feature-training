@@ -94,7 +94,7 @@ nohup python scripts/train_segmentation.py \
 
 **HuggingFace Integration**:
 - DINOv3权重加载：HuggingFace (with token) → Local Hub → Remote Hub
-- 需要设置: `export HUGGINGFACE_ACCESS_TOKEN="your_token"`
+- 需要设置: `export HUGGINGFACE_TOKEN="your_token"` (或向后兼容 `HUGGINGFACE_ACCESS_TOKEN`)
 - 支持模型: `facebook/dinov3-vitb16-pretrain-lvd1689m`
 
 **Hardware Recommendations**:

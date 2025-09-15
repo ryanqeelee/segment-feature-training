@@ -3,10 +3,11 @@ model:
   num_classes: 60
   num_queries: 100  # EoMT实例查询数量
   head:
-    d_model: 128    # EoMT模型维度 (平衡表达能力和参数效率)
+    d_model: 768    # EoMT模型维度 (匹配DINOv3原生特征维度)
     num_injection_layers: 2  # Query injection层数
     use_masked_attention: true  # 训练时使用masked attention约束
     use_pos_encoding: true      # 使用2D位置编码增强
+    mask_feature_dim: 768    # 分割区域特征维度 (匹配DINOv3原生768维)
 
 dataset:
   dataset_path: ./dataset/mvtec-d2s
@@ -22,18 +23,25 @@ dataset:
 
 training:
   epochs: 80
-  learning_rate: 0.001  # 与mask2former相同的学习率
+  learning_rate: 0.0005  # 降低学习率提升稳定性 (从0.001降到0.0005)
   weight_decay: 0.01
-  eval_every_epochs: 5
+  eval_every_epochs: 10
   save_every_epochs: 1
   keep_last_n_checkpoints: 3
   use_mixed_precision: true
-  gradient_clipping: 0.5
-  
+  gradient_clipping: 1.0  # 增强梯度裁剪 (从0.5增到1.0)
+
   # 学习率调度
-  warmup_steps: 1000
+  warmup_steps: 2000      # 增加warmup步数 (从1000增到2000)
   lr_scheduler: "cosine_with_warmup"
-  
+
+  # 损失函数权重配置 - 平衡各损失项
+  loss_weights:
+    classification: 1.0    # 分类损失权重
+    mask: 0.2             # 适度增加mask权重 (从0.1增到0.2)
+    dice: 0.8             # 降低dice权重避免过度主导 (从1.0降到0.8)
+    eos_coef: 0.1         # 背景类权重系数
+
   # EoMT特定训练策略
   mask_annealing:
     enabled: true

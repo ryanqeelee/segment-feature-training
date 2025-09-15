@@ -61,9 +61,9 @@ def parse_arguments():
     parser.add_argument(
         '--model-type',
         type=str,
-        default='instance_mask2former',
+        default=None,
         choices=['instance_mask2former', 'instance_eomt', 'training', 'production', 'lightweight', 'pure_linear_probing', 'legacy'],
-        help='Model configuration type (instance_mask2former default)'
+        help='Model configuration type (overrides config file if specified)'
     )
     
     # Dataset arguments
@@ -268,9 +268,9 @@ def setup_distributed_training(args):
 def create_model_and_optimizer(config: Dict[str, Any], args, device):
     """Create model and setup for training"""
     model_config = config.get('model', {})
-    model_type = args.model_type or model_config.get('type', 'instance_mask2former')
+    model_type = args.model_type or model_config.get('type', 'instance_eomt')
     num_classes = model_config.get('num_classes', 61)
-    
+
     logger.info(f"Creating {model_type} model with {num_classes} classes")
     
     # Create model (instance pipeline only)
@@ -281,12 +281,23 @@ def create_model_and_optimizer(config: Dict[str, Any], args, device):
     else:
         head_type = 'mask2former'
     head_cfg = model_config.get('head', {}) if isinstance(model_config.get('head', {}), dict) else {}
+
+    # EoMT特定配置处理
+    if head_type == 'eomt':
+        # 对EoMT，优先使用num_injection_layers，回退到num_layers
+        head_num_layers = head_cfg.get('num_injection_layers', head_cfg.get('num_layers', 2))
+        head_d_model = head_cfg.get('d_model', 128)  # EoMT默认128
+    else:
+        # Mask2Former使用传统配置
+        head_num_layers = head_cfg.get('num_layers', 3)
+        head_d_model = head_cfg.get('d_model', 256)  # Mask2Former默认256
+
     model = InstanceSegModel(
         head_type=head_type,
         num_classes=num_classes,
         num_queries=model_config.get('num_queries', 100),
-        head_d_model=head_cfg.get('d_model', 256),
-        head_num_layers=head_cfg.get('num_layers', 3),
+        head_d_model=head_d_model,
+        head_num_layers=head_num_layers,
     )
     
     # Move model to device
@@ -388,7 +399,7 @@ def create_training_controller(model, config: Dict[str, Any], args):
             # Combine them
             scheduler = SequentialLR(optimizer, schedulers=[warmup_scheduler, cosine_scheduler], milestones=[warmup_steps])
         
-        trainer = InstanceTrainer(model, optimizer, torch.device(training_config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu')), scheduler=scheduler)
+        trainer = InstanceTrainer(model, optimizer, torch.device(training_config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu')), scheduler=scheduler, config=config)
         # Configure gradient clipping from config if provided
         if 'gradient_clipping' in training_config:
             try:
@@ -396,7 +407,10 @@ def create_training_controller(model, config: Dict[str, Any], args):
             except Exception:
                 trainer.max_grad_norm = None
     else:
-        trainer = create_trainer(model, training_config)
+        # Fallback for other model types - use InstanceTrainer as default
+        base_lr = training_config.get('learning_rate', 1e-4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr, weight_decay=training_config.get('weight_decay', 0.01))
+        trainer = InstanceTrainer(model, optimizer, torch.device(training_config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu')), config=config)
     
     logger.info("Training controller created successfully")
     return trainer
@@ -483,7 +497,11 @@ def run_training(args, config: Dict[str, Any]):
     # Start training
     try:
         logger.info("🚀 Starting training process...")
-        if args.model_type in ('instance_mask2former', 'instance_eomt'):
+        # Get effective model type (same logic as in create_model_and_optimizer)
+        model_config = config.get('model', {})
+        effective_model_type = args.model_type or model_config.get('type', 'instance_eomt')
+
+        if effective_model_type in ('instance_mask2former', 'instance_eomt'):
             # Minimal training loop for instance trainer
             history = {'train_loss': []}
             device = torch.device('cuda' if torch.cuda.is_available() and not args.no_cuda else 'cpu')

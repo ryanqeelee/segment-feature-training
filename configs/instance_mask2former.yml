@@ -3,7 +3,7 @@ model:
   num_classes: 60
   num_queries: 100
   head:
-    d_model: 384
+    d_model: 768    # 匹配DINOv3原生特征维度
     num_layers: 3
 
 dataset:

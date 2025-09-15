@@ -44,6 +44,9 @@ class DINOv3FrozenBackbone(nn.Module):
         self.input_size = input_size
         self.cache_features = cache_features
         
+        # 验证环境变量配置
+        self._validate_environment_setup()
+
         # 加载预训练模型（本地权重优先，其次本地hub仓，最后远程hub）
         self._load_pretrained_model(pretrained)
         
@@ -63,6 +66,42 @@ class DINOv3FrozenBackbone(nn.Module):
         print(f"   - Extract layers: {extract_layers}")
         print(f"   - Input size: {input_size}")
         print(f"   - All parameters frozen permanently")
+
+    def _validate_environment_setup(self):
+        """验证环境变量配置，确保在训练机器上的正确设置"""
+        # 检查本地路径
+        local_paths = [
+            '/data3/projects/aipos_training/models/facebook/dinov3-vitb16-pretrain-lvd1689m',  # 服务器路径
+            '/Users/rui/projects/rongxun/aipos_training/models/facebook/dinov3-vitb16-pretrain-lvd1689m',  # 本地开发路径
+        ]
+
+        local_available = False
+        for path in local_paths:
+            if os.path.isdir(path) and os.path.isfile(os.path.join(path, 'model.safetensors')):
+                local_available = True
+                print(f"✅ DINOv3 local weights found: {path}")
+                break
+
+        if not local_available:
+            weights_dir = os.environ.get('DINOV3_LOCAL_WEIGHTS')
+            if weights_dir and os.path.isdir(weights_dir):
+                print(f"✅ DINOv3 local weights from env: {weights_dir}")
+                local_available = True
+            else:
+                print("⚠️  No local DINOv3 weights found, will attempt HuggingFace/remote loading")
+
+        # 检查HuggingFace token
+        hf_token = os.environ.get('HUGGINGFACE_TOKEN') or os.environ.get('HUGGINGFACE_ACCESS_TOKEN')
+        if hf_token:
+            print(f"✅ HuggingFace token configured")
+        elif not local_available:
+            print("⚠️  No HuggingFace token found. Set HUGGINGFACE_TOKEN for remote model access")
+
+        # 环境变量标准化提示
+        if os.environ.get('HUGGINGFACE_ACCESS_TOKEN') and not os.environ.get('HUGGINGFACE_TOKEN'):
+            print("💡 Tip: Consider updating to HUGGINGFACE_TOKEN (HUGGINGFACE_ACCESS_TOKEN still supported)")
+
+        return local_available
         
     def _load_pretrained_model(self, pretrained: bool):
         """加载预训练模型（优先本地 safetensors/Transformers，其次本地 hub，最后远程 hub）"""
@@ -135,7 +174,8 @@ class DINOv3FrozenBackbone(nn.Module):
             # 若本地均失败，继续尝试 hub
 
         # 3) 尝试从 HuggingFace 加载 DINOv3
-        hf_token = os.environ.get('HUGGINGFACE_ACCESS_TOKEN')
+        # 标准化环境变量：优先使用HUGGINGFACE_TOKEN，向后兼容HUGGINGFACE_ACCESS_TOKEN
+        hf_token = os.environ.get('HUGGINGFACE_TOKEN') or os.environ.get('HUGGINGFACE_ACCESS_TOKEN')
         if hf_token:
             try:
                 from transformers import AutoModel, AutoImageProcessor

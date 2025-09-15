@@ -52,7 +52,7 @@ class Mask2FormerLiteHead(nn.Module):
         # Project pixel decoder channels -> d_model
         self.input_proj = nn.Conv2d(in_channels, d_model, kernel_size=1)
         self.decoder = nn.ModuleList([TransformerDecoderLayer(d_model, 8, 1024) for _ in range(num_layers)])
-        self.class_head = nn.Linear(d_model, num_classes)
+        self.class_head = nn.Linear(d_model, num_classes + 1)  # +1 for background class like EOMT
         # Fixed: Add proper mask embedding layer for mask prediction
         self.mask_embed = nn.Linear(d_model, d_model)
 

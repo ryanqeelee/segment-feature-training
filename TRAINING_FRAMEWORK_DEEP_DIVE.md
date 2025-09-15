@@ -71,7 +71,7 @@ class DINOv3FrozenBackbone(nn.Module):
         super().__init__()
 
         # HuggingFace兼容加载
-        hf_token = os.environ.get('HUGGINGFACE_ACCESS_TOKEN')
+        hf_token = os.environ.get('HUGGINGFACE_TOKEN') or os.environ.get('HUGGINGFACE_ACCESS_TOKEN')
         if hf_token:
             self.model = AutoModel.from_pretrained(
                 "facebook/dinov3-vitb16-pretrain-lvd1689m",
