@@ -447,23 +447,18 @@ class EoMTHead(nn.Module):
             ) for _ in range(num_injection_layers)
         ])
         
-        # 4. Masked Attention Controller (训练时使用)
-        if use_masked_attention:
-            self.mask_controller = MaskAttentionController(
-                d_model=d_model,
-                num_queries=num_queries
-            )
+        # 4. EoMT设计: 不使用复杂的attention controller
+        # 论文核心: "No adapters. No decoders. Just the ViT."
+        # 去除MaskAttentionController以符合论文的minimal设计
         
         # 5. 输出头部 - 增强用于精度优先
         self.class_head = nn.Linear(d_model, num_classes + 1, bias=True)
 
-        # Enhanced mask embedding for better segmentation accuracy
-        self.mask_embed = nn.Sequential(
-            nn.Linear(d_model, self.mask_feature_dim, bias=True),
-            nn.LayerNorm(self.mask_feature_dim),
-            nn.ReLU(inplace=True),
-            nn.Linear(self.mask_feature_dim, self.mask_feature_dim, bias=True)
-        )
+        # EoMT设计: 简单的mask projection，符合"minimal"原则
+        if self.mask_feature_dim != d_model:
+            self.mask_embed = nn.Linear(d_model, self.mask_feature_dim, bias=True)
+        else:
+            self.mask_embed = nn.Identity()  # 如果维度相同，直接使用
 
         # Enhanced mask feature projection for better spatial interaction
         self.mask_proj = nn.Conv2d(d_model, self.mask_feature_dim, 1, bias=False)
@@ -637,112 +632,47 @@ class EoMTHead(nn.Module):
         for i, feat in enumerate(projected_features):
             main_features = main_features + weights[i] * feat  # [B, d_model, H, W]
         
-        # 3. 准备序列输入: 将空间特征转为序列
-        patch_features = main_features.flatten(2).permute(0, 2, 1)  # [B, H*W, d_model]
-        
-        # 4. 准备queries
-        queries = self.instance_queries.unsqueeze(0).expand(B, -1, -1)  # [B, num_queries, d_model]
-        
-        # 5. Query Injection: 连接queries和patches
-        # 这是EoMT的核心创新 - queries作为特殊tokens加入序列
-        combined_sequence = torch.cat([queries, patch_features], dim=1)  # [B, num_queries+H*W, d_model]
-        
-        # 6. 通过Query Injection层进行联合attention
-        current_sequence = combined_sequence
-        
-        for layer_idx, injection_layer in enumerate(self.query_injection_layers):
-            try:
-                # Create attention mask (used during training)
-                attn_mask = None
-                if self.training and self.use_masked_attention and self.mask_controller is not None:
-                    try:
-                        # Create masked attention constraints
-                        mask_matrix = self.mask_controller.create_mask_matrix(
-                            H, W, device, self.mask_controller.mask_strength
-                        )
-                        if mask_matrix is not None:
-                            # Build complete attention mask
-                            seq_len = current_sequence.size(1)
-                            attn_mask = torch.zeros(seq_len, seq_len, device=device, dtype=torch.bool)
-                            # Queries can only attend to themselves and assigned patches
-                            if mask_matrix.shape[0] == self.num_queries and mask_matrix.shape[1] == H * W:
-                                attn_mask[:self.num_queries, self.num_queries:] = mask_matrix.bool()
-                            else:
-                                # Fallback: disable mask if shape mismatch
-                                attn_mask = None
-                    except Exception as e:
-                        # Gracefully handle mask creation failures
-                        import logging
-                        logging.getLogger(__name__).warning(
-                            f"Masked attention creation failed at layer {layer_idx}: {e}. "
-                            "Continuing without mask."
-                        )
-                        attn_mask = None
+        # 3. 准备tokens序列
+        patch_tokens = main_features.flatten(2).permute(0, 2, 1)  # [B, H*W, d_model]
+        query_tokens = self.instance_queries.unsqueeze(0).expand(B, -1, -1)  # [B, num_queries, d_model]
 
-                # Pass through transformer layer (true Query Injection)
-                try:
-                    current_sequence = injection_layer(current_sequence, src_mask=attn_mask)
-                except RuntimeError as e:
-                    raise RuntimeError(
-                        f"Query injection failed at layer {layer_idx}: {e}. "
-                        f"Sequence shape: {current_sequence.shape}, "
-                        f"Mask shape: {attn_mask.shape if attn_mask is not None else None}"
-                    ) from e
+        # 4. EoMT核心: 简单的query injection
+        # 正确的EoMT设计: queries和patches连接，通过transformer联合处理
+        combined_tokens = torch.cat([query_tokens, patch_tokens], dim=1)  # [B, num_queries+H*W, d_model]
 
-            except Exception as e:
-                raise RuntimeError(f"Query injection layer {layer_idx} failed: {e}") from e
+        # 5. 通过transformer进行联合处理 - 简化版本，去除复杂mask
+        # EoMT原则: "No adapters. No decoders. Just the ViT."
+        processed_tokens = combined_tokens
+
+        for injection_layer in self.query_injection_layers:
+            # 简化调用: 不使用mask，让attention自然流动
+            processed_tokens = injection_layer(processed_tokens)
+
+        # 6. 提取最终的query representations
+        final_queries = processed_tokens[:, :self.num_queries, :]  # [B, num_queries, d_model]
         
-        # 7. 提取处理后的queries - Fix: Add detach for memory management
-        final_queries = current_sequence[:, :self.num_queries, :]  # [B, num_queries, d_model]
-        updated_patches = current_sequence[:, self.num_queries:, :].detach()  # [B, H*W, d_model] - detach to prevent grad accumulation
-        
-        # 8. 输出预测
+        # 7. 生成预测
+        # 分类预测
         class_logits = self.class_head(final_queries)  # [B, num_queries, num_classes+1]
-        mask_embeds = self.mask_embed(final_queries)   # [B, num_queries, d_model//4]
-        
-        # 9. Enhanced Mask预测: 使用增强的特征交互提升精度
-        updated_patch_features = updated_patches.permute(0, 2, 1).reshape(B, self.d_model, H, W)
 
-        # Enhanced mask prediction with dedicated feature projection
-        feat_for_mask = self.mask_proj(updated_patch_features)  # [B, mask_feature_dim, H, W]
+        # Mask预测 - 简化版本
+        if self.mask_feature_dim is not None:
+            mask_queries = self.mask_embed(final_queries)  # [B, num_queries, mask_feature_dim]
+        else:
+            mask_queries = final_queries
 
-        # Enhanced mask prediction with better feature interaction
-        mask_logits = torch.einsum('bqc,bchw->bqhw', mask_embeds, feat_for_mask)
+        # 使用原始投影特征计算mask
+        mask_features = self.mask_proj(main_features)  # [B, mask_feature_dim, H, W]
+        mask_logits = torch.einsum('bqd,bdhw->bqhw', mask_queries, mask_features)  # [B, num_queries, H, W]
         
         return {
             'class_logits': class_logits,
             'mask_logits': mask_logits
         }
 
-    def set_mask_annealing(self, epoch: int, total_epochs: int, annealing_type: str = 'cosine'):
-        """
-        设置mask annealing - 动态调整mask强度
-
-        Args:
-            epoch: 当前epoch
-            total_epochs: 总epoch数
-            annealing_type: annealing类型 ('linear', 'cosine', 'exponential')
-        """
-        if not self.use_masked_attention or not hasattr(self, 'mask_controller'):
-            return
-
-        progress = epoch / max(total_epochs, 1)
-
-        if annealing_type == 'linear':
-            # 线性annealing: 1.0 -> 0.1
-            strength = 1.0 - 0.9 * progress
-        elif annealing_type == 'cosine':
-            # 余弦annealing: 更平滑的过渡
-            strength = 0.5 * (1 + math.cos(math.pi * progress))
-            strength = 0.1 + 0.9 * strength  # 映射到[0.1, 1.0]
-        elif annealing_type == 'exponential':
-            # 指数annealing: 快速衰减
-            strength = math.exp(-5 * progress)
-            strength = 0.1 + 0.9 * strength  # 映射到[0.1, 1.0]
-        else:
-            strength = 1.0  # 默认不变
-
-        self.mask_controller.set_mask_strength(strength)
+    # EoMT设计: 不需要mask annealing
+    # 论文强调简单性: "No adapters. No decoders. Just the ViT."
+    # 移除mask annealing方法以符合论文设计
 
     def get_loss_function(self) -> EoMTLoss:
         """
