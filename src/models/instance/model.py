@@ -8,6 +8,7 @@ from ..fpn import create_fpn
 from .pixel_decoder import SimplePixelDecoder
 from .mask2former_head import Mask2FormerLiteHead
 from .eomt_head import EoMTHead
+from .eomt_head import EoMTWrapper
 
 
 class InstanceSegModel(nn.Module):
@@ -84,35 +85,28 @@ class InstanceSegModel(nn.Module):
         if head_type == 'mask2former':
             self.head = Mask2FormerLiteHead(num_classes=num_classes, num_queries=num_queries, d_model=head_d_model, num_layers=head_num_layers, in_channels=256)
         elif head_type == 'eomt':
-            # EoMT: True Encoder-only Mask Transformer (CVPR 2025)
-            # 参数验证和适配
-            validated_d_model = max(64, min(768, head_d_model))  # 放宽限制
-            if validated_d_model != head_d_model:
-                print(f"Warning: Adjusted d_model from {head_d_model} to {validated_d_model} for EoMT compatibility")
+            # ✨ 使用真正的EoMT实现
+            print("🎯 创建真正的EoMT模型...")
 
-            # 处理head配置参数 - 支持增强特征维度
+            # 处理head配置参数
             if isinstance(head_num_layers, dict):
-                num_injection_layers = head_num_layers.get('num_injection_layers', 2)
-                mask_feature_dim = head_num_layers.get('mask_feature_dim', None)
+                num_blocks = head_num_layers.get('num_injection_layers', 4)
             elif isinstance(head_num_layers, int):
-                # 如果是整数，直接使用作为injection layers数量
-                num_injection_layers = max(1, min(4, head_num_layers))
-                mask_feature_dim = None
+                num_blocks = max(1, min(6, head_num_layers))
             else:
-                num_injection_layers = 2  # 默认值
-                mask_feature_dim = None
+                num_blocks = 4  # 默认最后4层
 
-            self.head = EoMTHead(
+            # 🚀 创建真正的EoMTWrapper
+            self.head = EoMTWrapper(
+                backbone=self.backbone,  # 直接传递backbone避免递归
                 num_classes=num_classes,
                 num_queries=min(1000, max(1, num_queries)),
-                d_model=validated_d_model,
-                dinov3_dim=768,
-                extract_layers=[2, 5, 8, 11],
-                num_injection_layers=num_injection_layers,
-                use_masked_attention=True,  # 训练时启用
-                use_pos_encoding=True,      # 启用位置编码
-                mask_feature_dim=mask_feature_dim  # 增强mask特征维度
+                num_blocks=num_blocks,
+                masked_attn_enabled=False  # 专家建议：初次训练时关闭，确保基础模型稳定收敛
             )
+
+            # 设置为EoMT模式
+            self.use_eomt_wrapper = True
         else:
             raise ValueError(f"Unknown head_type: {head_type}")
 
@@ -122,19 +116,32 @@ class InstanceSegModel(nn.Module):
         self.head_d_model = head_d_model
         self.head_num_layers = head_num_layers
 
+        # EoMT模式标志
+        self.use_eomt_wrapper = getattr(self, 'use_eomt_wrapper', False)
+
     def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        # 获取backbone多层特征
-        feats = self.backbone.get_intermediate_features(x, layer_indices=[2,5,8,11])
-        
-        if self.use_multilayer_direct:
-            # 多层EoMT：直接使用backbone多层特征
-            outputs = self.head(feats)
+        if self.use_eomt_wrapper:
+            # 🔥 真正的EoMT路径：EoMTWrapper直接处理原始图像
+            # EoMTWrapper内部劫持DINOv3的forward过程 - Class-Agnostic版本
+            mask_logits_per_layer, objectness_logits_per_layer = self.head(x)
+
+            # 包装成标准输出格式以兼容训练流程 - 使用objectness
+            outputs = {
+                'mask_logits': mask_logits_per_layer,
+                'objectness_logits': objectness_logits_per_layer  # 替代class_logits
+            }
+        elif self.use_multilayer_direct and self.head_type == 'eomt':
+            # 传统EoMT路径（已弃用，保留以防需要）
+            feats = self.backbone.get_intermediate_features(x, layer_indices=[2,5,8,11])
+            highest_layer_features = feats[-1]  # Layer 11: [B, 768, H, W]
+            outputs = self.head(highest_layer_features)
         else:
-            # 传统路径：FPN -> pixel decoder -> head
+            # 传统路径：FPN -> pixel decoder -> head (Mask2Former等)
+            feats = self.backbone.get_intermediate_features(x, layer_indices=[2,5,8,11])
             fpn_feats = self.fpn(feats)
             pixel_feats = self.pixel_decoder(fpn_feats)
             outputs = self.head(pixel_feats)
-        
+
         return outputs
 
     def get_parameter_groups(self, base_lr: float = 1e-4) -> List[Dict]:

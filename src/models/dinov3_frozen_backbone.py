@@ -255,12 +255,9 @@ class DINOv3FrozenBackbone(nn.Module):
                 for idx in self.extract_layers:
                     # transformer 第 idx 层对应 hidden_states[idx+1]
                     hs = hidden_states[idx + 1]  # [B, N, C]
-                    # 计算并移除 CLS 与 register tokens
-                    N = hs.size(1)
-                    expected_patches = (self.input_size // 16) * (self.input_size // 16)
-                    reg_tokens = max(N - 1 - expected_patches, 0)
-                    start = 1 + reg_tokens
-                    patch_tokens = hs[:, start:, :]
+                    # 🔥 精确切片：DINOv3固定有1个CLS + 4个register tokens = 5个前缀tokens
+                    # 专家建议：使用精确切片而非动态计算
+                    patch_tokens = hs[:, 5:, :]  # 跳过前5个tokens (1 CLS + 4 register)
                     feat_dim = patch_tokens.size(-1)  # 768
                     patch_hw = int((patch_tokens.size(1)) ** 0.5)
                     feature_map = patch_tokens.transpose(1, 2).reshape(
@@ -288,18 +285,10 @@ class DINOv3FrozenBackbone(nn.Module):
                 x = layer(x)
                 
                 if i in self.extract_layers:
-                    # 计算并移除 CLS 与 register tokens
+                    # 🔥 精确切片：DINOv3固定有1个CLS + 4个register tokens = 5个前缀tokens
+                    # 专家建议：使用精确切片而非动态计算
                     tokens = x
-                    N = tokens.size(1)
-                    expected_patches = (self.input_size // 16) * (self.input_size // 16)
-                    reg_tokens = 0
-                    if hasattr(self.model, 'cls_token'):
-                        reg_tokens = max(N - 1 - expected_patches, 0)
-                        start = 1 + reg_tokens
-                        patch_tokens = tokens[:, start:, :]
-                    else:
-                        # 无 CLS，则直接按尾部 expected_patches 截取
-                        patch_tokens = tokens[:, -expected_patches:, :]
+                    patch_tokens = tokens[:, 5:, :]  # 跳过前5个tokens (1 CLS + 4 register)
                     
                     # 重塑为空间特征图
                     feat_dim = patch_tokens.size(-1)  # 768

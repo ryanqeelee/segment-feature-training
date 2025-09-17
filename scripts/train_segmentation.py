@@ -629,22 +629,27 @@ def run_training(args, config: Dict[str, Any]):
             except Exception as e:
                 logger.warning(f"Final checkpoint save failed: {e}")
             training_history = history
-        else:
-            training_history = trainer.train(
-                train_loader=train_loader,
-                val_loader=val_loader,
-                resume_from=args.resume
-            )
         
         logger.info("✅ Training completed successfully!")
         
         # Save final training history
         if not args.distributed or args.rank == 0:
-            history_path = Path(args.log_dir) / 'training_history.json'
-            import json
-            with open(history_path, 'w') as f:
-                json.dump(training_history, f, indent=2, default=str)
-            logger.info(f"Training history saved: {history_path}")
+            try:
+                # Ensure log directory exists
+                log_dir_path = Path(args.log_dir)
+                log_dir_path.mkdir(parents=True, exist_ok=True)
+
+                history_path = log_dir_path / 'training_history.json'
+                import json
+                # Only save if training_history is defined and not None
+                if 'training_history' in locals() and training_history is not None:
+                    with open(history_path, 'w') as f:
+                        json.dump(training_history, f, indent=2, default=str)
+                    logger.info(f"Training history saved: {history_path}")
+                else:
+                    logger.warning("No training history to save")
+            except Exception as e:
+                logger.warning(f"Failed to save training history: {e}")
         
         return training_history
         

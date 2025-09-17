@@ -23,9 +23,9 @@ dataset:
 
 training:
   epochs: 80
-  learning_rate: 0.0005  # 降低学习率提升稳定性 (从0.001降到0.0005)
+  learning_rate: 0.0003  # 调整到合理的学习率平衡稳定性和收敛速度
   weight_decay: 0.01
-  eval_every_epochs: 10
+  eval_every_epochs: 20  # 减少验证频率，从10→20 epochs
   save_every_epochs: 1
   keep_last_n_checkpoints: 3
   use_mixed_precision: true
@@ -35,12 +35,13 @@ training:
   warmup_steps: 2000      # 增加warmup步数 (从1000增到2000)
   lr_scheduler: "cosine_with_warmup"
 
-  # 损失函数权重配置 - 平衡各损失项
+  # 损失函数权重配置 - Class-Agnostic版本 (专家建议)
   loss_weights:
-    classification: 1.0    # 分类损失权重
-    mask: 0.2             # 适度增加mask权重 (从0.1增到0.2)
-    dice: 0.8             # 降低dice权重避免过度主导 (从1.0降到0.8)
-    eos_coef: 0.1         # 背景类权重系数
+    loss_objectness: 2.0  # Objectness损失权重 (替代classification)
+    loss_mask: 5.0        # 增加mask权重提升分割质量
+    loss_dice: 5.0        # 增加dice权重提升分割质量
+    # 真正EoMT的Layer-wise supervision权重 (后面层权重更大)
+    layer_weights: [0.4, 1.0]  # 2层预测的权重分配 (匹配num_injection_layers: 2)
 
   # EoMT特定训练策略
   mask_annealing:
@@ -48,6 +49,13 @@ training:
     start_epoch: 5      # 开始减弱mask约束的轮数
     end_epoch: 25       # 完全移除mask约束的轮数
     strategy: "linear"  # 线性退火策略
+
+  # Class-Agnostic推理配置 (专家建议)
+  inference:
+    objectness_threshold: 0.3    # 降低阈值增加召回 (平均0.5，降到0.3)
+    top_k_queries: 50           # 减少query数量加速验证 (100→50)
+    mask_binary_threshold: 0.1   # 降低mask二值化阈值，增加mask覆盖
+    min_area_ratio: 0.0001      # 降低最小面积比例，允许更小的mask
 
 logging:
   log_dir: ./logs
