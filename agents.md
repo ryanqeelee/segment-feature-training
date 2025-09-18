@@ -21,6 +21,10 @@ Train EoMT with paper settings:
 ```bash
 python scripts/train_segmentation.py --config configs/instance_eomt.yml --no-dry-run
 ```
+Always activate the virtual environment before any script:
+```bash
+source venv/bin/activate
+```
 Resume work or inspect output with `--resume checkpoints/eomt/best_model.pth` and `tail -f logs/eomt_*.log`.
 Run static checks using `black src tests`, `flake8 src tests`, and `mypy src`.
 

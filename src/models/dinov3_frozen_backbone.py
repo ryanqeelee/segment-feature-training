@@ -267,9 +267,7 @@ class DINOv3FrozenBackbone(nn.Module):
                 for idx in self.extract_layers:
                     # transformer 第 idx 层对应 hidden_states[idx+1]
                     hs = hidden_states[idx + 1]  # [B, N, C]
-                    # 🔥 精确切片：DINOv3固定有1个CLS + 4个register tokens = 5个前缀tokens
-                    # 专家建议：使用精确切片而非动态计算
-                    patch_tokens = hs[:, 5:, :]  # 跳过前5个tokens (1 CLS + 4 register)
+                    patch_tokens = hs[:, self.num_prefix_tokens:, :]
                     feat_dim = patch_tokens.size(-1)  # 768
                     patch_hw = int((patch_tokens.size(1)) ** 0.5)
                     feature_map = patch_tokens.transpose(1, 2).reshape(
@@ -300,7 +298,7 @@ class DINOv3FrozenBackbone(nn.Module):
                     # 🔥 精确切片：DINOv3固定有1个CLS + 4个register tokens = 5个前缀tokens
                     # 专家建议：使用精确切片而非动态计算
                     tokens = x
-                    patch_tokens = tokens[:, 5:, :]  # 跳过前5个tokens (1 CLS + 4 register)
+                    patch_tokens = tokens[:, self.num_prefix_tokens:, :]
                     
                     # 重塑为空间特征图
                     feat_dim = patch_tokens.size(-1)  # 768
