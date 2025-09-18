@@ -148,12 +148,12 @@ class InstanceTrainer:
             self.mask_binary_threshold = 0.3
             self.min_area_ratio = 0.0005
 
-        # 默认关闭 objectness 监控，必要时可通过配置打开
-        self.monitor_objectness = False
+        # 默认开启 objectness 监控，可在配置中关闭
+        self.monitor_objectness = True
         if config and 'training' in config and isinstance(config['training'], dict):
             metrics_cfg = config['training'].get('metrics', {})
             if isinstance(metrics_cfg, dict):
-                self.monitor_objectness = bool(metrics_cfg.get('monitor_objectness', False))
+                self.monitor_objectness = bool(metrics_cfg.get('monitor_objectness', True))
 
         # 根据模型类型选择损失函数
         if (hasattr(model, 'head_type') and model.head_type == 'eomt') or hasattr(model, 'use_eomt_wrapper'):
@@ -324,9 +324,9 @@ class InstanceTrainer:
                 ml = torch.nn.functional.interpolate(ml.unsqueeze(0), size=(img_h, img_w), mode='bilinear', align_corners=False).squeeze(0)
             sigm = torch.sigmoid(ml)  # [Q,H,W]
             # 🔧 专家建议：使用配置文件中的推理阈值，便于调优
-            score_thresh = getattr(self, 'objectness_threshold', 0.1)   # 从配置加载或默认0.1
+            score_thresh = max(0.02, getattr(self, 'objectness_threshold', 0.1))
             top_k = getattr(self, 'top_k_queries', min(100, Q))         # 从配置加载或默认100
-            mask_bin_thresh = getattr(self, 'mask_binary_threshold', 0.3) # 从配置加载或默认0.3
+            mask_bin_thresh = max(0.05, getattr(self, 'mask_binary_threshold', 0.3))
             min_area_ratio = getattr(self, 'min_area_ratio', 0.0005)     # 从配置加载或默认0.0005
 
             # Rank queries by classification confidence

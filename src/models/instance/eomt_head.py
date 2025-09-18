@@ -540,6 +540,10 @@ class EoMTHead(nn.Module):
         query_feats = outputs["query_features"][-1]
         backbone_tokens = outputs["query_backbone_tokens"][-1]
 
+        # Ensure individual embeddings are normalized for retrieval stability
+        query_feats = F.normalize(query_feats, p=2, dim=-1)
+        backbone_tokens = F.normalize(backbone_tokens, p=2, dim=-1)
+
         if fuse == "concat":
             fused = torch.cat([query_feats, backbone_tokens], dim=-1)
         elif fuse == "query":
@@ -549,8 +553,7 @@ class EoMTHead(nn.Module):
         else:
             raise ValueError(f"Unknown fuse mode: {fuse}")
 
-        if self.feature_norm:
-            fused = F.normalize(fused, p=2, dim=-1)
+        fused = F.normalize(fused, p=2, dim=-1)
         return fused
 
     def get_loss_function(self, layer_weights: Optional[List[float]] = None) -> EoMTLoss:
