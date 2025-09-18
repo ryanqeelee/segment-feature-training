@@ -61,7 +61,8 @@ class InstanceSegModel(nn.Module):
         
         if head_type == 'eomt' and not head_cfg:
             head_d_model = min(head_d_model, 192)
-            head_cfg['mask_feature_dim'] = max(80, head_d_model // 2)
+            head_cfg['mask_feature_dim'] = 88
+            head_cfg['feature_norm'] = False
 
         if not self.use_multilayer_direct:
             # Mask2Former路径：backbone -> FPN -> pixel decoder -> head
@@ -91,7 +92,8 @@ class InstanceSegModel(nn.Module):
                 num_injection_layers=head_num_layers,
                 patch_size=head_cfg.get('patch_size', 16),
                 use_masked_attention=head_cfg.get('use_masked_attention', True),
-                injection_start_block=head_cfg.get('injection_start_block', 8)
+                injection_start_block=head_cfg.get('injection_start_block', 8),
+                feature_norm=head_cfg.get('feature_norm', False)
             )
         else:
             raise ValueError(f"Unknown head_type: {head_type}")

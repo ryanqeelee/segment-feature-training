@@ -130,6 +130,11 @@ class InstanceTrainer:
             eos_coef = 0.1
 
         # 🔧 专家建议：从配置文件加载推理参数，便于调优
+        self.mask_annealing_cfg: Dict[str, Any] = {}
+        if config and 'training' in config and isinstance(config['training'], dict):
+            if 'mask_annealing' in config['training'] and isinstance(config['training']['mask_annealing'], dict):
+                self.mask_annealing_cfg = config['training']['mask_annealing']
+
         if config and 'training' in config and 'inference' in config['training']:
             inference_config = config['training']['inference']
             self.objectness_threshold = inference_config.get('objectness_threshold', 0.1)
@@ -177,7 +182,16 @@ class InstanceTrainer:
         # 设置mask annealing (如果是EoMT模型)
         if hasattr(self.model, 'head_type') and self.model.head_type == 'eomt' and total_epochs is not None:
             if hasattr(self.model.head, 'set_mask_annealing'):
-                self.model.head.set_mask_annealing(epoch, total_epochs, annealing_type='cosine')
+                strategy = self.mask_annealing_cfg.get('strategy', 'linear')
+                start_epoch = int(self.mask_annealing_cfg.get('start_epoch', 0))
+                end_epoch = self.mask_annealing_cfg.get('end_epoch', total_epochs)
+                self.model.head.set_mask_annealing(
+                    epoch,
+                    total_epochs,
+                    annealing_type=strategy,
+                    start_epoch=start_epoch,
+                    end_epoch=end_epoch,
+                )
 
         total_loss = 0.0
         steps = 0

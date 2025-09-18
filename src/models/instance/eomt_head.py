@@ -267,6 +267,7 @@ class EoMTHead(nn.Module):
         patch_size: int = 16,
         use_masked_attention: bool = True,
         injection_start_block: int = 8,
+        feature_norm: bool = False,
     ) -> None:
         super().__init__()
 
@@ -279,6 +280,7 @@ class EoMTHead(nn.Module):
         self.patch_size = patch_size
         self.injection_start_block = injection_start_block
         self.use_masked_attention = use_masked_attention
+        self.feature_norm = feature_norm
 
         self.embed_dim = backbone.embed_dim
         self.num_prefix_tokens = backbone.num_prefix_tokens
@@ -345,7 +347,12 @@ class EoMTHead(nn.Module):
         mask_features = self.mask_upsample(self.patch_proj(patch_map))
         scale = math.sqrt(self.mask_feature_dim)
         mask_logits = torch.einsum("bqc,bdhw->bqhw", mask_embedding, mask_features) / scale
-        return mask_logits, class_logits, query_features, queries_768
+        retrieval_query_features = query_features
+        retrieval_queries_768 = queries_768
+        if self.feature_norm:
+            retrieval_query_features = F.normalize(retrieval_query_features, p=2, dim=-1)
+            retrieval_queries_768 = F.normalize(retrieval_queries_768, p=2, dim=-1)
+        return mask_logits, class_logits, retrieval_query_features, retrieval_queries_768
 
     def _build_attention_mask(
         self,
@@ -447,14 +454,29 @@ class EoMTHead(nn.Module):
         epoch: int,
         total_epochs: int,
         annealing_type: str = "linear",
+        start_epoch: int = 0,
+        end_epoch: Optional[int] = None,
     ) -> None:
         if not self.mask_controller or total_epochs <= 0:
             return
-        if annealing_type == "linear":
-            strength = 1.0 - epoch / max(total_epochs, 1)
+
+        end_epoch = total_epochs if end_epoch is None else end_epoch
+        if end_epoch <= start_epoch:
+            progress = 1.0
         else:
-            strength = 0.5 * (1.0 + math.cos(math.pi * epoch / max(total_epochs, 1)))
-        self.mask_controller.set_mask_strength(strength)
+            if epoch < start_epoch:
+                self.mask_controller.set_mask_strength(1.0)
+                return
+            clamped_epoch = min(epoch, end_epoch)
+            progress = (clamped_epoch - start_epoch) / max(end_epoch - start_epoch, 1)
+
+        progress = max(0.0, min(1.0, progress))
+
+        if annealing_type == "cosine":
+            strength = 0.5 * (1.0 + math.cos(math.pi * progress))
+        else:
+            strength = 1.0 - progress
+        self.mask_controller.set_mask_strength(float(strength))
 
     def forward(self, images: torch.Tensor) -> Dict[str, List[torch.Tensor]]:
         mask_strength = self.mask_controller.strength if self.mask_controller else 1.0
@@ -507,6 +529,29 @@ class EoMTHead(nn.Module):
             "query_features": query_features_list,
             "query_backbone_tokens": query_tokens_list,
         }
+
+    def get_retrieval_features(
+        self,
+        outputs: Dict[str, List[torch.Tensor]],
+        fuse: str = "concat",
+    ) -> torch.Tensor:
+        """Construct retrieval-friendly embeddings from head outputs."""
+
+        query_feats = outputs["query_features"][-1]
+        backbone_tokens = outputs["query_backbone_tokens"][-1]
+
+        if fuse == "concat":
+            fused = torch.cat([query_feats, backbone_tokens], dim=-1)
+        elif fuse == "query":
+            fused = query_feats
+        elif fuse == "backbone":
+            fused = backbone_tokens
+        else:
+            raise ValueError(f"Unknown fuse mode: {fuse}")
+
+        if self.feature_norm:
+            fused = F.normalize(fused, p=2, dim=-1)
+        return fused
 
     def get_loss_function(self, layer_weights: Optional[List[float]] = None) -> EoMTLoss:
         matcher = EoMTHungarianMatcher()

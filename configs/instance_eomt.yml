@@ -4,11 +4,12 @@ model:
   num_queries: 100
   head:
     d_model: 192
-    mask_feature_dim: 80
+    mask_feature_dim: 88
     num_injection_layers: 2
     patch_size: 16
     use_masked_attention: true
     injection_start_block: 8
+    feature_norm: true
 
 dataset:
   dataset_path: ./dataset/mvtec-d2s
@@ -23,12 +24,12 @@ dataset:
     photometric_prob: 0.4
 
 training:
-  epochs: 80
+  epochs: 300
   learning_rate: 0.0003
   weight_decay: 0.01
-  eval_every_epochs: 20
+  eval_every_epochs: 15
   save_every_epochs: 1
-  keep_last_n_checkpoints: 3
+  keep_last_n_checkpoints: 30
   use_mixed_precision: true
   gradient_clipping: 1.0
 
@@ -36,15 +37,15 @@ training:
   lr_scheduler: "cosine_with_warmup"
 
   loss_weights:
-    loss_ce: 6.0
-    loss_mask: 5.0
-    loss_dice: 5.0
+    loss_ce: 1.0
+    loss_mask: 10.0
+    loss_dice: 10.0
 
   mask_annealing:
     enabled: true
-    start_epoch: 5
-    end_epoch: 25
-    strategy: linear
+    start_epoch: 3
+    end_epoch: 20
+    strategy: cosine
 
   inference:
     objectness_threshold: 0.05
