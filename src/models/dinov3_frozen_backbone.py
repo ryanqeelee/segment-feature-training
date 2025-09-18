@@ -1,3 +1,8 @@
+# src/models/dinov3_frozen_backbone.py
+# 冻结的 DINOv3 backbone 封装，提供查询注入与特征缓存能力
+# 目标：为 EoMT 头部提供稳定的 patch/rope 信息，维持生产级推理路径
+# RELEVANT FILES:src/models/instance/eomt_head.py,src/models/instance/model.py,src/training/instance_trainer.py
+
 """
 DINOv3 Frozen Backbone Implementation for Pure Linear Probing
 
@@ -38,29 +43,36 @@ class DINOv3FrozenBackbone(nn.Module):
         device: Optional[torch.device] = None
     ):
         super().__init__()
-        
         self.model_name = model_name
         self.extract_layers = extract_layers
         self.input_size = input_size
         self.cache_features = cache_features
-        
+
         # 验证环境变量配置
         self._validate_environment_setup()
 
         # 加载预训练模型（本地权重优先，其次本地hub仓，最后远程hub）
         self._load_pretrained_model(pretrained)
-        
+
         # 永久冻结所有参数
         self._freeze_permanently()
-        
+
         # 设置为评估模式，永不改变
         self.eval()
-        
+
         # 特征缓存
         self.feature_cache = {}
         # 标记为永久冻结，供训练策略判断
         self.is_permanently_frozen = True
-        
+
+        # 供EoMT使用的基础属性
+        self.embed_dim = getattr(self.model, "embed_dim", 768)
+        storage_tokens = getattr(self.model, "n_storage_tokens", None)
+        if storage_tokens is None:
+            storage_tokens = getattr(getattr(self.model, "config", object()), "num_register_tokens", 0)
+        self.num_prefix_tokens = 1 + int(storage_tokens)
+        self.patch_size = getattr(self.model, "patch_size", 16)
+
         print(f"✅ DINOv3 Frozen Backbone initialized:")
         print(f"   - Model: {model_name}")
         print(f"   - Extract layers: {extract_layers}")
@@ -302,6 +314,129 @@ class DINOv3FrozenBackbone(nn.Module):
             
             return features
 
+    # ------------------------ Query Injection Support ---------------------
+
+    def _ensure_hub_backend(self) -> None:
+        if getattr(self, '_backend', None) != 'hub':
+            raise NotImplementedError("Query injection currently requires torch.hub DINOv3 backbone")
+
+    def _resize_input(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[-2:] != (self.input_size, self.input_size):
+            x = F.interpolate(x, size=(self.input_size, self.input_size), mode='bilinear', align_corners=False)
+        return x
+
+    def _prepare_tokens_with_prefix(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
+        """Prepare tokens (cls + register + patch) before transformer blocks."""
+        self._ensure_hub_backend()
+        x = self._resize_input(x)
+        if hasattr(self.model, 'prepare_tokens_with_masks'):
+            tokens, hw = self.model.prepare_tokens_with_masks(x)
+            return tokens, hw
+
+        B = x.shape[0]
+        tokens = self.model.patch_embed(x)
+        pos_embed = getattr(self.model, 'pos_embed', None)
+        if pos_embed is not None:
+            if pos_embed.shape[1] == tokens.shape[1]:
+                tokens = tokens + pos_embed
+            elif pos_embed.shape[1] >= tokens.shape[1]:
+                tokens = tokens + pos_embed[:, -tokens.shape[1]:, :]
+        reg = getattr(self.model, 'register_tokens', None)
+        if reg is not None:
+            reg = reg.expand(B, -1, -1)
+            tokens = torch.cat([reg, tokens], dim=1)
+        cls = getattr(self.model, 'cls_token', None)
+        if cls is not None:
+            cls = cls.expand(B, -1, -1)
+            tokens = torch.cat([cls, tokens], dim=1)
+        grid = (self.input_size // self.patch_size, self.input_size // self.patch_size)
+        return tokens, grid
+
+    def prepare_tokens_with_grid(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
+        """公开接口：返回tokens与patch网格大小。"""
+        if getattr(self, '_backend', None) == 'hub':
+            return self._prepare_tokens_with_prefix(x)
+        # HuggingFace transformers 路径
+        if getattr(self, '_backend', None) == 'hf':
+            return self._prepare_tokens_hf(x)
+        if hasattr(self.model, 'prepare_tokens_with_masks'):
+            x_resized = self._resize_input(x)
+            tokens, hw = self.model.prepare_tokens_with_masks(x_resized)
+            return tokens, hw
+
+        raise NotImplementedError("Current backbone backend does not support token preparation")
+
+    def _prepare_tokens_hf(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
+        """HuggingFace DINOv3 token准备：返回 [B, prefix+N, C] tokens."""
+        x_resized = self._resize_input(x)
+        with torch.no_grad():
+            tokens = self.model.embeddings(x_resized.to(dtype=self.model.embeddings.patch_embeddings.weight.dtype))
+        grid = (x_resized.shape[-2] // self.patch_size, x_resized.shape[-1] // self.patch_size)
+        return tokens, grid
+
+    def get_rope_embeddings(self, x: torch.Tensor) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """返回与prepare_tokens匹配的RoPE张量。"""
+        if getattr(self, '_backend', None) == 'hf':
+            x_resized = self._resize_input(x)
+            cos, sin = self.model.rope_embeddings(x_resized.to(dtype=self.model.embeddings.patch_embeddings.weight.dtype))
+            return cos, sin
+        rope_fn = getattr(self.model, 'rope_embed', None)
+        if rope_fn is not None:
+            grid = self.input_size // self.patch_size
+            return rope_fn(H=grid, W=grid)
+        return None
+
+    def forward_with_query_injection(self,
+                                     x: torch.Tensor,
+                                     query_embed: torch.Tensor,
+                                     start_block: int,
+                                     num_blocks: int,
+                                     mask_strength: float = 1.0
+                                     ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        """
+        Run DINOv3 blocks with query injection.
+
+        Args:
+            x: input image [B,3,H,W]
+            query_embed: [num_queries, embed_dim]
+            start_block: index to start injection (e.g., 8)
+            num_blocks: number of blocks to inject (e.g., 2)
+            mask_strength: scaling for query tokens (annealing)
+        Returns:
+            query_states: list of query tensors per injected block [B,Q,C]
+            patch_tokens: list of patch tokens per injected block [B,L,C]
+        """
+        self._ensure_hub_backend()
+        tokens, hw = self._prepare_tokens_with_prefix(x)
+        tokens = tokens.detach()  # [B, prefix+L, C]
+        B, total_tokens, embed_dim = tokens.shape
+        queries = query_embed.unsqueeze(0).expand(B, -1, -1) * float(mask_strength)
+
+        query_states: List[torch.Tensor] = []
+        patch_states: List[torch.Tensor] = []
+
+        prefix_len = 0
+        if getattr(self.model, 'cls_token', None) is not None:
+            prefix_len += 1
+        reg_tokens = getattr(self.model, 'register_tokens', None)
+        if reg_tokens is not None:
+            prefix_len += reg_tokens.shape[1]
+        for idx, block in enumerate(self.model.blocks):
+            if idx < start_block:
+                tokens = block(tokens)
+            else:
+                if len(query_states) >= num_blocks:
+                    tokens = block(tokens)
+                    continue
+                tok_len = tokens.size(1)
+                combined = torch.cat([tokens, queries], dim=1)
+                combined = block(combined)
+                tokens = combined[:, :tok_len, :]
+                queries = combined[:, tok_len:, :]
+                query_states.append(queries)
+                patch_states.append(tokens[:, prefix_len:, :])
+
+        return query_states, patch_states
     def get_intermediate_features(self, x: torch.Tensor, layer_indices: Optional[List[int]] = None) -> List[torch.Tensor]:
         """与 segmentation_model 期望的接口对齐，返回多层特征图列表。
 
@@ -359,7 +494,7 @@ class DINOv3FrozenBackbone(nn.Module):
                     feature_map = patch_tokens.transpose(1, 2).reshape(B, feat_dim, patch_h, patch_w)
                     features.append(feature_map)
             return features
-    
+
     def get_feature_dimensions(self) -> Dict[str, int]:
         """获取特征维度信息"""
         return {
@@ -383,6 +518,14 @@ class DINOv3FrozenBackbone(nn.Module):
             'extract_layers': self.extract_layers,
             'training_strategy': 'Pure Linear Probing'
         }
+
+    def get_transformer_blocks(self) -> List[nn.Module]:
+        """返回Transformer block 列表，兼容HF与torch.hub实现。"""
+        if hasattr(self.model, 'blocks'):
+            return list(self.model.blocks)
+        if hasattr(self.model, 'layer'):
+            return list(self.model.layer)
+        raise NotImplementedError("Unsupported DINOv3 implementation: no blocks/layer attribute")
     
     def enable_cache(self):
         """启用特征缓存"""

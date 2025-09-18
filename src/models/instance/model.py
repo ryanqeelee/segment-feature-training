@@ -8,7 +8,6 @@ from ..fpn import create_fpn
 from .pixel_decoder import SimplePixelDecoder
 from .mask2former_head import Mask2FormerLiteHead
 from .eomt_head import EoMTHead
-from .eomt_head import EoMTWrapper
 
 
 class InstanceSegModel(nn.Module):
@@ -23,6 +22,7 @@ class InstanceSegModel(nn.Module):
         super().__init__()
 
         # Fix: Load configuration if path provided using existing secure loader
+        head_cfg: Dict = {}
         if config_path is not None:
             try:
                 from ...utils.security import load_config_securely
@@ -32,25 +32,17 @@ class InstanceSegModel(nn.Module):
                 model_config = config.get('model', {})
                 head_config = model_config.get('head', {})
 
+                head_cfg = head_config if isinstance(head_config, dict) else {}
+
                 num_classes = model_config.get('num_classes', num_classes)
                 num_queries = model_config.get('num_queries', num_queries)
-                head_d_model = head_config.get('d_model', head_d_model)
-                head_num_layers = head_config.get('num_injection_layers', head_num_layers)
-
-                # Extract feature dimensions to match Mask2Former
-                mask_feature_dim = head_config.get('mask_feature_dim', None)
-                if mask_feature_dim:
-                    head_num_layers = {
-                        'num_injection_layers': head_num_layers if isinstance(head_num_layers, int) else head_num_layers,
-                        'mask_feature_dim': mask_feature_dim
-                    }
+                head_d_model = head_cfg.get('d_model', head_d_model)
+                head_num_layers = head_cfg.get('num_injection_layers', head_num_layers)
 
                 print(f"✓ Loaded EOMT configuration securely from: {config_path}")
                 print(f"  - Classes: {num_classes}, Queries: {num_queries}")
                 print(f"  - d_model: {head_d_model} (Mask2Former compatible)")
                 print(f"  - Injection layers: {head_num_layers}")
-                if mask_feature_dim:
-                    print(f"  - Mask feature dim: {mask_feature_dim} (Mask2Former compatible)")
             except Exception as e:
                 print(f"⚠ Warning: Failed to load config from {config_path}: {e}")
                 print("  Using default parameters instead.")
@@ -67,6 +59,10 @@ class InstanceSegModel(nn.Module):
         # EoMT默认使用多层特征，mask2former使用FPN
         self.use_multilayer_direct = (head_type == 'eomt')
         
+        if head_type == 'eomt' and not head_cfg:
+            head_d_model = min(head_d_model, 192)
+            head_cfg['mask_feature_dim'] = max(80, head_d_model // 2)
+
         if not self.use_multilayer_direct:
             # Mask2Former路径：backbone -> FPN -> pixel decoder -> head
             self.fpn = create_fpn(
@@ -85,28 +81,18 @@ class InstanceSegModel(nn.Module):
         if head_type == 'mask2former':
             self.head = Mask2FormerLiteHead(num_classes=num_classes, num_queries=num_queries, d_model=head_d_model, num_layers=head_num_layers, in_channels=256)
         elif head_type == 'eomt':
-            # ✨ 使用真正的EoMT实现
-            print("🎯 创建真正的EoMT模型...")
-
-            # 处理head配置参数
-            if isinstance(head_num_layers, dict):
-                num_blocks = head_num_layers.get('num_injection_layers', 4)
-            elif isinstance(head_num_layers, int):
-                num_blocks = max(1, min(6, head_num_layers))
-            else:
-                num_blocks = 4  # 默认最后4层
-
-            # 🚀 创建真正的EoMTWrapper
-            self.head = EoMTWrapper(
-                backbone=self.backbone,  # 直接传递backbone避免递归
+            mask_feat_dim = head_cfg.get('mask_feature_dim', max(64, head_d_model // 2))
+            self.head = EoMTHead(
+                backbone=self.backbone,
                 num_classes=num_classes,
-                num_queries=min(1000, max(1, num_queries)),
-                num_blocks=num_blocks,
-                masked_attn_enabled=False  # 专家建议：初次训练时关闭，确保基础模型稳定收敛
+                num_queries=num_queries,
+                d_model=head_d_model,
+                mask_feature_dim=mask_feat_dim,
+                num_injection_layers=head_num_layers,
+                patch_size=head_cfg.get('patch_size', 16),
+                use_masked_attention=head_cfg.get('use_masked_attention', True),
+                injection_start_block=head_cfg.get('injection_start_block', 8)
             )
-
-            # 设置为EoMT模式
-            self.use_eomt_wrapper = True
         else:
             raise ValueError(f"Unknown head_type: {head_type}")
 
@@ -117,24 +103,9 @@ class InstanceSegModel(nn.Module):
         self.head_num_layers = head_num_layers
 
         # EoMT模式标志
-        self.use_eomt_wrapper = getattr(self, 'use_eomt_wrapper', False)
-
     def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-        if self.use_eomt_wrapper:
-            # 🔥 真正的EoMT路径：EoMTWrapper直接处理原始图像
-            # EoMTWrapper内部劫持DINOv3的forward过程 - Class-Agnostic版本
-            mask_logits_per_layer, objectness_logits_per_layer = self.head(x)
-
-            # 包装成标准输出格式以兼容训练流程 - 使用objectness
-            outputs = {
-                'mask_logits': mask_logits_per_layer,
-                'objectness_logits': objectness_logits_per_layer  # 替代class_logits
-            }
-        elif self.use_multilayer_direct and self.head_type == 'eomt':
-            # 传统EoMT路径（已弃用，保留以防需要）
-            feats = self.backbone.get_intermediate_features(x, layer_indices=[2,5,8,11])
-            highest_layer_features = feats[-1]  # Layer 11: [B, 768, H, W]
-            outputs = self.head(highest_layer_features)
+        if self.head_type == 'eomt':
+            outputs = self.head(x)
         else:
             # 传统路径：FPN -> pixel decoder -> head (Mask2Former等)
             feats = self.backbone.get_intermediate_features(x, layer_indices=[2,5,8,11])
@@ -209,28 +180,15 @@ class InstanceSegModel(nn.Module):
             model_config = config.get('model', {})
             head_config = model_config.get('head', {})
 
-            # Add default values for EOMT parameters if missing - Match Mask2Former
-            head_config.setdefault('d_model', 384)  # Match Mask2Former
-            head_config.setdefault('num_injection_layers', 2)
-            head_config.setdefault('mask_feature_dim', 384)  # Match Mask2Former features
-
-            # Prepare enhanced head configuration
-            head_layers_config = {
-                'num_injection_layers': head_config.get('num_injection_layers', 2),
-                'mask_feature_dim': head_config.get('mask_feature_dim', 128)
-            }
-
             return cls(
                 head_type=model_config.get('type', 'instance_eomt'),
                 num_classes=model_config.get('num_classes', 60),
                 num_queries=model_config.get('num_queries', 100),
-                head_d_model=head_config.get('d_model', 384),  # Match Mask2Former
-                head_num_layers=head_layers_config,
+                head_d_model=head_config.get('d_model', 256),
+                head_num_layers=head_config.get('num_injection_layers', 2),
                 config_path=config_path
             )
         except Exception as e:
             print(f"Error creating model from config: {e}")
             print("Falling back to default EOMT configuration...")
             return cls(head_type='eomt', num_classes=60, num_queries=100)
-
-

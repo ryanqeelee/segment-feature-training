@@ -1,13 +1,14 @@
 model:
-  type: instance_eomt  # EoMT - Encoder-only Mask Transformer (CVPR 2025)
+  type: instance_eomt
   num_classes: 60
-  num_queries: 100  # EoMT实例查询数量
+  num_queries: 100
   head:
-    d_model: 768    # EoMT模型维度 (匹配DINOv3原生特征维度)
-    num_injection_layers: 2  # Query injection层数
-    use_masked_attention: true  # 训练时使用masked attention约束
-    use_pos_encoding: true      # 使用2D位置编码增强
-    mask_feature_dim: 768    # 分割区域特征维度 (匹配DINOv3原生768维)
+    d_model: 192
+    mask_feature_dim: 80
+    num_injection_layers: 2
+    patch_size: 16
+    use_masked_attention: true
+    injection_start_block: 8
 
 dataset:
   dataset_path: ./dataset/mvtec-d2s
@@ -23,39 +24,33 @@ dataset:
 
 training:
   epochs: 80
-  learning_rate: 0.0003  # 调整到合理的学习率平衡稳定性和收敛速度
+  learning_rate: 0.0003
   weight_decay: 0.01
-  eval_every_epochs: 20  # 减少验证频率，从10→20 epochs
+  eval_every_epochs: 20
   save_every_epochs: 1
   keep_last_n_checkpoints: 3
   use_mixed_precision: true
-  gradient_clipping: 1.0  # 增强梯度裁剪 (从0.5增到1.0)
+  gradient_clipping: 1.0
 
-  # 学习率调度
-  warmup_steps: 2000      # 增加warmup步数 (从1000增到2000)
+  warmup_steps: 2000
   lr_scheduler: "cosine_with_warmup"
 
-  # 损失函数权重配置 - Class-Agnostic版本 (专家建议)
   loss_weights:
-    loss_objectness: 2.0  # Objectness损失权重 (替代classification)
-    loss_mask: 5.0        # 增加mask权重提升分割质量
-    loss_dice: 5.0        # 增加dice权重提升分割质量
-    # 真正EoMT的Layer-wise supervision权重 (后面层权重更大)
-    layer_weights: [0.4, 1.0]  # 2层预测的权重分配 (匹配num_injection_layers: 2)
+    loss_ce: 2.0
+    loss_mask: 5.0
+    loss_dice: 5.0
 
-  # EoMT特定训练策略
   mask_annealing:
     enabled: true
-    start_epoch: 5      # 开始减弱mask约束的轮数
-    end_epoch: 25       # 完全移除mask约束的轮数
-    strategy: "linear"  # 线性退火策略
+    start_epoch: 5
+    end_epoch: 25
+    strategy: linear
 
-  # Class-Agnostic推理配置 (专家建议)
   inference:
-    objectness_threshold: 0.3    # 降低阈值增加召回 (平均0.5，降到0.3)
-    top_k_queries: 50           # 减少query数量加速验证 (100→50)
-    mask_binary_threshold: 0.1   # 降低mask二值化阈值，增加mask覆盖
-    min_area_ratio: 0.0001      # 降低最小面积比例，允许更小的mask
+    objectness_threshold: 0.3
+    top_k_queries: 50
+    mask_binary_threshold: 0.1
+    min_area_ratio: 0.0001
 
 logging:
   log_dir: ./logs
