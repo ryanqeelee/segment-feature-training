@@ -126,8 +126,8 @@ class InstanceSegModel(nn.Module):
             param_groups.append({ 'params': neck_params, 'lr': base_lr * 1.0, 'name': 'neck' })
         
         # 头部参数
-        param_groups.append({ 'params': self.head.parameters(), 'lr': base_lr * 1.0, 'name': 'head' })
-        
+        param_groups.append({ 'params': self.head.parameters(), 'lr': base_lr * 2.0, 'name': 'head' })
+
         return param_groups
 
     def get_model_info(self) -> Dict:

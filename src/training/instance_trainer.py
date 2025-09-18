@@ -260,10 +260,12 @@ class InstanceTrainer:
             mask_logits = outputs['mask_logits']
 
         class_probs = class_logits.softmax(-1)
+        fg_probs = class_probs[..., :-1]
         results: List[Dict[str, Any]] = []
         B, Q, h, w = mask_logits.shape
+        cat_maps = batch.get('catid_map') or batch.get('idx_to_catid') or {}
         for b in range(B):
-            probs, cls_ids = class_probs[b].max(dim=-1)
+            probs, cls_ids = fg_probs[b].max(dim=-1)
             # 🚀 验证加速：限制mask尺寸，避免大图上采样开销
             if 'orig_size' in batch and isinstance(batch['orig_size'], list) and len(batch['orig_size']) > b:
                 img_h, img_w = batch['orig_size'][b]
@@ -315,9 +317,13 @@ class InstanceTrainer:
                     filtered_counts['area_small'] += 1
                     continue
                 cls_idx = int(cls_ids[q].cpu().item())
-                cat_map = batch.get('catid_map') or batch.get('idx_to_catid') or {}
-                background_class = getattr(self.model, 'num_classes', class_probs.shape[-1] - 1)
-                if cls_idx >= background_class:
+                cat_map = {}
+                if isinstance(cat_maps, (list, tuple)):
+                    if b < len(cat_maps):
+                        cat_map = cat_maps[b]
+                elif isinstance(cat_maps, dict):
+                    cat_map = cat_maps
+                if cls_idx not in cat_map:
                     filtered_counts['background'] += 1
                     continue
                 cat_id = int(cat_map.get(cls_idx, cls_idx))
