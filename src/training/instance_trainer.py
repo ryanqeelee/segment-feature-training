@@ -8,7 +8,8 @@ from __future__ import annotations
 import os
 import time
 from collections import defaultdict
-from typing import Dict, List, Optional, Any
+import logging
+from typing import Dict, List, Optional, Any, Tuple
 
 import torch
 import torch.nn as nn
@@ -180,6 +181,9 @@ class InstanceTrainer:
 
         total_loss = 0.0
         steps = 0
+        logging_loss_ce = 0.0
+        logging_loss_mask = 0.0
+        logging_loss_dice = 0.0
         pbar = tqdm(loader, desc=f"Train Epoch {epoch+1}", leave=False)
 
         for batch in pbar:
@@ -206,9 +210,13 @@ class InstanceTrainer:
                         for loss_name, loss_value in loss_dict.items():
                             if loss_name != 'total_loss' and torch.isfinite(loss_value):
                                 print(f"      - {loss_name}: {loss_value.item():.6f}")
+                    logging_loss_ce += float(loss_dict.get('loss_ce', 0.0))
+                    logging_loss_mask += float(loss_dict.get('loss_mask', 0.0))
+                    logging_loss_dice += float(loss_dict.get('loss_dice', 0.0))
                 else:
                     targets = {'masks': masks_list, 'labels': labels_list}
                     loss = self.criterion(outputs['class_logits'], outputs['mask_logits'], targets)
+                    logging_loss_ce += float(loss.detach().item())
 
             # NaN/Inf guard
             if not torch.isfinite(loss):
@@ -247,9 +255,31 @@ class InstanceTrainer:
             if steps % 50 == 0:
                 torch.cuda.empty_cache()
 
-        return {'loss': total_loss/max(steps,1)}
+        avg_loss = total_loss / max(steps, 1)
+        head_lr = next((group['lr'] for group in self.optimizer.param_groups if group.get('name') == 'head'), self.optimizer.param_groups[-1]['lr'])
 
-    def _to_coco_results(self, outputs: Dict[str, torch.Tensor], batch: Dict[str, Any], image_ids: List[int]) -> List[Dict[str, Any]]:
+        logger = logging.getLogger('training')
+        if self.use_eomt_loss:
+            avg_loss_ce = logging_loss_ce / max(steps, 1)
+            avg_loss_mask = logging_loss_mask / max(steps, 1)
+            avg_loss_dice = logging_loss_dice / max(steps, 1)
+            logger.info(
+                f"Epoch {epoch+1}: train_loss={avg_loss:.4f} "
+                f"(ce={avg_loss_ce:.4f}, mask={avg_loss_mask:.4f}, dice={avg_loss_dice:.4f}) "
+                f"lr_head={head_lr:.6f}"
+            )
+        else:
+            logger.info(f"Epoch {epoch+1}: train_loss={avg_loss:.4f} lr_head={head_lr:.6f}")
+
+        return {'loss': avg_loss}
+
+    def _to_coco_results(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        batch: Dict[str, Any],
+        image_ids: List[int],
+        debug_accumulator: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
         # 处理EoMT多层输出：使用最后一层进行验证
         # 🔥 处理Class-Agnostic版本 (专家建议)
         if isinstance(outputs['class_logits'], list):
@@ -355,15 +385,29 @@ class InstanceTrainer:
                 kept_cats.append(cat_id)
                 kept_scores.append(score)
 
+            kept_count = len(kept_masks)
+
             # 🔍 简化验证统计信息
             if debug_this_batch:
                 total_filtered = sum(filtered_counts.values())
-                kept_count = len(kept_masks)
                 print(f"🔍 验证 - 图像{b}: 置信度[{scores.min():.3f}-{scores.max():.3f}] 保留={kept_count} 过滤={total_filtered}")
                 if kept_count > 0:
                     print(f"  保留预测: 分数{min(kept_scores):.3f}-{max(kept_scores):.3f}, 类别{set(kept_cats)}")
                 else:
                     print(f"  过滤原因: 背景类{filtered_counts['background']}, 区域问题{filtered_counts['area_zero']+filtered_counts['area_small']}")
+
+            if debug_accumulator is not None:
+                debug_accumulator['kept_per_image'].append(kept_count)
+                debug_accumulator['filtered_score'] += filtered_counts['score']
+                debug_accumulator['filtered_area'] += filtered_counts['area_zero'] + filtered_counts['area_small']
+                debug_accumulator['filtered_background'] += filtered_counts['background']
+                debug_accumulator['filtered_nms'] += filtered_counts['nms']
+                if kept_scores:
+                    debug_accumulator['fg_conf_sum'] += sum(kept_scores)
+                    debug_accumulator['fg_conf_count'] += len(kept_scores)
+                debug_accumulator['bg_prob_sum'] += float(class_probs[b, :, -1].mean().item())
+                debug_accumulator['image_count'] += 1
+                debug_accumulator['total_predictions'] += kept_count
 
             # Encode kept masks
             for m, cat_id, score in zip(kept_masks, kept_cats, kept_scores):
@@ -391,6 +435,18 @@ class InstanceTrainer:
         kept_counts: List[int] = []
         objectness_probs_all: List[torch.Tensor] = []
         should_monitor_objectness = bool(getattr(self, 'monitor_objectness', False))
+        debug_stats = {
+            'kept_per_image': [],
+            'filtered_score': 0,
+            'filtered_area': 0,
+            'filtered_background': 0,
+            'filtered_nms': 0,
+            'fg_conf_sum': 0.0,
+            'fg_conf_count': 0,
+            'bg_prob_sum': 0.0,
+            'image_count': 0,
+            'total_predictions': 0,
+        }
 
         with torch.no_grad():
             # 🚀 验证优化：限制验证样本数量，加速验证过程
@@ -403,17 +459,16 @@ class InstanceTrainer:
                 image_ids = batch['image_id'] if isinstance(batch['image_id'], list) else batch['image_id'].tolist()
                 outputs = self.model(images)
 
-                res = self._to_coco_results(outputs, batch, image_ids)
+                res = self._to_coco_results(outputs, batch, image_ids, debug_accumulator=debug_stats)
                 all_results.extend(res)
-                # track kept predictions per image (rough estimate)
-                kept_counts.append(len(res) // max(len(image_ids), 1))
 
                 if should_monitor_objectness:
                     logits = outputs['class_logits'][-1] if isinstance(outputs['class_logits'], list) else outputs['class_logits']
                     objectness_probs_all.append(logits.softmax(-1).detach().cpu())
+        kept_counts = debug_stats['kept_per_image']
+        logger = logging.getLogger('training')
         if len(kept_counts) > 0:
-            import logging
-            logging.getLogger('training').info(f"Validation: avg kept predictions per image ~ {sum(kept_counts)/len(kept_counts):.2f}")
+            logger.info(f"Validation: avg kept predictions per image ~ {sum(kept_counts)/len(kept_counts):.2f}")
 
         # 🔍 专家建议：分析objectness分布 (检查是否为理想的双峰分布)
         if should_monitor_objectness and objectness_probs_all:
@@ -427,7 +482,6 @@ class InstanceTrainer:
             high_conf_ratio = (all_probs > 0.7).float().mean().item()  # 高置信度比例
             middle_conf_ratio = ((all_probs >= 0.3) & (all_probs <= 0.7)).float().mean().item()  # 中等置信度比例
 
-            logger = logging.getLogger('training')
             logger.info(f"🔍 Objectness分布分析 (Epoch {epoch}):")
             logger.info(f"   - 平均置信度: {mean_prob:.3f} ± {std_prob:.3f}")
             logger.info(f"   - 低置信度 (<0.3): {low_conf_ratio:.1%}")
@@ -526,5 +580,18 @@ class InstanceTrainer:
             else:
                 print(f"   🔍 类别匹配良好，mAP为0可能因为IoU不足或mask质量问题")
 
+        avg_fg_conf = 0.0
+        if debug_stats['fg_conf_count'] > 0:
+            avg_fg_conf = debug_stats['fg_conf_sum'] / debug_stats['fg_conf_count']
+        avg_bg_prob = 0.0
+        if debug_stats['image_count'] > 0:
+            avg_bg_prob = debug_stats['bg_prob_sum'] / debug_stats['image_count']
+
         metrics = evaluate_coco_instance(coco_gt, all_results)
+        logger.info(
+            f"Validation debug: preds={debug_stats['total_predictions']} "
+            f"filtered(score={debug_stats['filtered_score']}, background={debug_stats['filtered_background']}, "
+            f"area={debug_stats['filtered_area']}, nms={debug_stats['filtered_nms']}) "
+            f"mean_conf={avg_fg_conf:.3f}, mean_bg={avg_bg_prob:.3f}"
+        )
         return metrics
