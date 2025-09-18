@@ -9,7 +9,7 @@ import os
 import time
 from collections import defaultdict
 import logging
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any
 
 import torch
 import torch.nn as nn
@@ -220,7 +220,6 @@ class InstanceTrainer:
 
             # NaN/Inf guard
             if not torch.isfinite(loss):
-                import logging
                 logging.getLogger('training').warning("Non-finite loss encountered; skipping step")
                 self.optimizer.zero_grad(set_to_none=True)
                 continue
@@ -432,7 +431,6 @@ class InstanceTrainer:
     def validate(self, loader: DataLoader, coco_gt, epoch: int = 0) -> Dict[str, float]:
         self.model.eval()
         all_results: List[Dict[str, Any]] = []
-        kept_counts: List[int] = []
         objectness_probs_all: List[torch.Tensor] = []
         should_monitor_objectness = bool(getattr(self, 'monitor_objectness', False))
         debug_stats = {
@@ -472,7 +470,6 @@ class InstanceTrainer:
 
         # 🔍 专家建议：分析objectness分布 (检查是否为理想的双峰分布)
         if should_monitor_objectness and objectness_probs_all:
-            import logging
             all_probs = torch.cat(objectness_probs_all, dim=0).flatten()  # [N*B*Q]
 
             # 计算分布统计
