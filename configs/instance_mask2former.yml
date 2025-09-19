@@ -5,6 +5,7 @@ model:
   head:
     d_model: 768    # 匹配DINOv3原生特征维度
     num_layers: 3
+    include_background: false
 
 dataset:
   dataset_path: ./dataset/mvtec-d2s
@@ -38,4 +39,3 @@ logging:
 paths:
   checkpoint_dir: ./checkpoints/mask2former
   log_dir: ./logs/mask2former
-

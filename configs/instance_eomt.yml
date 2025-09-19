@@ -25,7 +25,7 @@ dataset:
 
 training:
   epochs: 300
-  learning_rate: 0.0002
+  learning_rate: 0.0001
   weight_decay: 0.01
   eval_every_epochs: 15
   save_every_epochs: 1
@@ -50,15 +50,15 @@ training:
 
   mask_annealing:
     enabled: true
-    start_epoch: 15
-    end_epoch: 60
+    start_epoch: 20
+    end_epoch: 80
     strategy: cosine
 
   inference:
-    objectness_threshold: 0.03
-    top_k_queries: 50
-    mask_binary_threshold: 0.15
-    min_area_ratio: 0.001
+    objectness_threshold: 0.02
+    top_k_queries: 80
+    mask_binary_threshold: 0.1
+    min_area_ratio: 0.0005
 
 logging:
   log_dir: ./logs/eomt

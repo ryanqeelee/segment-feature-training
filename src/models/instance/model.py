@@ -8,6 +8,7 @@ from ..fpn import create_fpn
 from .pixel_decoder import SimplePixelDecoder
 from .mask2former_head import Mask2FormerLiteHead
 from .eomt_head import EoMTHead
+from utils.security import load_config_securely
 
 
 class InstanceSegModel(nn.Module):
@@ -25,7 +26,6 @@ class InstanceSegModel(nn.Module):
         head_cfg: Dict = {}
         if config_path is not None:
             try:
-                from ...utils.security import load_config_securely
                 config = load_config_securely(config_path)
 
                 # Override parameters with config values including enhanced features
@@ -80,7 +80,8 @@ class InstanceSegModel(nn.Module):
         
         # Instance head
         if head_type == 'mask2former':
-            self.head = Mask2FormerLiteHead(num_classes=num_classes, num_queries=num_queries, d_model=head_d_model, num_layers=head_num_layers, in_channels=256)
+            include_background = head_cfg.get('include_background', True)
+            self.head = Mask2FormerLiteHead(num_classes=num_classes, num_queries=num_queries, d_model=head_d_model, num_layers=head_num_layers, in_channels=256, include_background=include_background)
         elif head_type == 'eomt':
             mask_feat_dim = head_cfg.get('mask_feature_dim', max(64, head_d_model // 2))
             self.head = EoMTHead(

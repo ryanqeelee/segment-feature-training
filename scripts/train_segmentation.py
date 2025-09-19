@@ -582,6 +582,19 @@ def run_training(args, config: Dict[str, Any]):
                             if 'optimizer_state_dict' in loaded and loaded['optimizer_state_dict']:
                                 try:
                                     trainer.optimizer.load_state_dict(loaded['optimizer_state_dict'])
+                                    # Reset learning rates according to current config
+                                    base_lr = training_config.get('learning_rate', 1e-4)
+                                    for group in trainer.optimizer.param_groups:
+                                        name = group.get('name')
+                                        if name == 'backbone':
+                                            group['lr'] = base_lr * 0.1
+                                            group['initial_lr'] = base_lr * 0.1
+                                        elif name == 'head':
+                                            group['lr'] = base_lr * 2.0
+                                            group['initial_lr'] = base_lr * 2.0
+                                        else:
+                                            group['lr'] = base_lr
+                                            group['initial_lr'] = base_lr
                                 except Exception as e:
                                     logger.warning(f"Failed to load optimizer state: {e}")
                             start_epoch = int(loaded.get('epoch', 0))

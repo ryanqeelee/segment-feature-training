@@ -43,16 +43,19 @@ class Mask2FormerLiteHead(nn.Module):
                  num_queries: int = 100,
                  d_model: int = 384,  # Fixed: match config default
                  num_layers: int = 3,
-                 in_channels: int = 256):
+                 in_channels: int = 256,
+                 include_background: bool = True):
         super().__init__()
         self.num_classes = num_classes
         self.num_queries = num_queries
         self.d_model = d_model
+        self.include_background = include_background
         self.query_embed = nn.Embedding(num_queries, d_model)
         # Project pixel decoder channels -> d_model
         self.input_proj = nn.Conv2d(in_channels, d_model, kernel_size=1)
         self.decoder = nn.ModuleList([TransformerDecoderLayer(d_model, 8, 1024) for _ in range(num_layers)])
-        self.class_head = nn.Linear(d_model, num_classes + 1)  # +1 for background class like EOMT
+        out_classes = num_classes + 1 if include_background else num_classes
+        self.class_head = nn.Linear(d_model, out_classes)
         # Fixed: Add proper mask embedding layer for mask prediction
         self.mask_embed = nn.Linear(d_model, d_model)
 
@@ -68,5 +71,4 @@ class Mask2FormerLiteHead(nn.Module):
         mask_embed = self.mask_embed(queries)  # [B,Q,C]
         mask_logits = torch.einsum('bqc,bchw->bqhw', mask_embed, src)
         return { 'class_logits': class_logits, 'mask_logits': mask_logits }
-
 
