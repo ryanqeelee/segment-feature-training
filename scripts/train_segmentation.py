@@ -220,22 +220,11 @@ def setup_environment(args, config: Optional[Dict[str, Any]] = None):
     # Setup logging
     log_level = logging.DEBUG if args.debug else logging.INFO
 
-    # Load config to get model type for detailed logging
-    model_type = 'unknown'
-    if config is None and args.config:
-        try:
-            config = load_config(args.config)
-        except Exception:
-            config = None
-    if config:
-        model_type = config.get('model', {}).get('type', 'instance_eomt')
-
     setup_training_logger(
         log_dir=args.log_dir,
         console_level=log_level,
         file_level=logging.DEBUG,
-        model_type=model_type,
-        create_detailed_log=True
+        create_detailed_log=False
     )
     
     # Set random seeds for reproducibility
