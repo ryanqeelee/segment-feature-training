@@ -211,18 +211,31 @@ def load_config(config_path: str) -> Dict[str, Any]:
         raise
 
 
-def setup_environment(args):
+def setup_environment(args, config: Optional[Dict[str, Any]] = None):
     """Setup training environment and logging"""
     # Create directories
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     os.makedirs(args.log_dir, exist_ok=True)
-    
+
     # Setup logging
     log_level = logging.DEBUG if args.debug else logging.INFO
+
+    # Load config to get model type for detailed logging
+    model_type = 'unknown'
+    if config is None and args.config:
+        try:
+            config = load_config(args.config)
+        except Exception:
+            config = None
+    if config:
+        model_type = config.get('model', {}).get('type', 'instance_eomt')
+
     setup_training_logger(
         log_dir=args.log_dir,
         console_level=log_level,
-        file_level=logging.DEBUG
+        file_level=logging.DEBUG,
+        model_type=model_type,
+        create_detailed_log=True
     )
     
     # Set random seeds for reproducibility
@@ -367,14 +380,7 @@ def create_dataloaders(config: Dict[str, Any], args):
 def create_training_controller(model, config: Dict[str, Any], args):
     """Create training controller with configuration"""
     training_config = config.get('training', {})
-    # Prefer YAML paths (per-head) over CLI defaults
-    paths_cfg = config.get('paths', {})
-    if isinstance(paths_cfg, dict):
-        if paths_cfg.get('checkpoint_dir'):
-            args.checkpoint_dir = paths_cfg['checkpoint_dir']
-        if paths_cfg.get('log_dir'):
-            args.log_dir = paths_cfg['log_dir']
-    
+
     # Override config with command line arguments
     if args.epochs:
         training_config['epochs'] = args.epochs
@@ -482,6 +488,9 @@ def print_training_summary(args, config: Dict[str, Any], model, train_loader):
 
 def run_training(args, config: Dict[str, Any]):
     """Main training function"""
+    # Initialize training history
+    training_history = None
+
     # Setup device
     device = torch.device('cuda' if torch.cuda.is_available() and not args.no_cuda else 'cpu')
     logger.info(f"Using device: {device}")
@@ -519,7 +528,7 @@ def run_training(args, config: Dict[str, Any]):
         effective_model_type = args.model_type or model_config.get('type', 'instance_eomt')
         total_epochs = args.epochs or training_config.get('epochs', config.get('training', {}).get('epochs', 10))
 
-        if effective_model_type in ('instance_mask2former', 'instance_eomt'):
+        if effective_model_type in ('instance_mask2former', 'instance_eomt', 'instance_yolo11'):
             # Minimal training loop for instance trainer
             history = {'train_loss': []}
             device = torch.device('cuda' if torch.cuda.is_available() and not args.no_cuda else 'cpu')
@@ -692,14 +701,24 @@ def main():
     """Main entry point"""
     # Parse arguments
     args = parse_arguments()
-    
+
+    distributed = False
+
     try:
-        # Setup environment
-        setup_environment(args)
-        
-        # Load configuration
+        # Load configuration first to get paths
         config = load_config(args.config)
-        
+
+        # Apply path configuration before setup
+        paths_cfg = config.get('paths', {})
+        if isinstance(paths_cfg, dict):
+            if paths_cfg.get('checkpoint_dir'):
+                args.checkpoint_dir = paths_cfg['checkpoint_dir']
+            if paths_cfg.get('log_dir'):
+                args.log_dir = paths_cfg['log_dir']
+
+        # Setup environment
+        setup_environment(args, config=config)
+
         # Setup distributed training
         distributed = setup_distributed_training(args)
         

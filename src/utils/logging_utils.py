@@ -330,49 +330,65 @@ def setup_training_logger(log_dir: Union[str, Path],
                          log_filename: str = 'training.log',
                          console_level: int = logging.INFO,
                          file_level: int = logging.DEBUG,
-                         use_color: bool = True) -> logging.Logger:
+                         use_color: bool = True,
+                         model_type: str = None,
+                         create_detailed_log: bool = True) -> logging.Logger:
     """
-    Setup comprehensive training logging
-    
+    Setup comprehensive training logging with dual log files
+
     Args:
         log_dir: Directory for log files
-        log_filename: Name of log file
+        log_filename: Name of summary log file (e.g., 'training.log')
         console_level: Console logging level
         file_level: File logging level
         use_color: Use colored output for console
-        
+        model_type: Model type for detailed log naming (e.g., 'yolo11', 'eomt')
+        create_detailed_log: Whether to create timestamped detailed log
+
     Returns:
         Configured logger
     """
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
-    
+
     # Create logger
     training_logger = logging.getLogger('training')
     training_logger.setLevel(logging.DEBUG)
-    
+
     # Remove existing handlers
     training_logger.handlers.clear()
-    
+
     # Console handler
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(console_level)
     console_formatter = TrainingFormatter(use_color=use_color)
     console_handler.setFormatter(console_formatter)
     training_logger.addHandler(console_handler)
-    
-    # File handler
+
+    # Summary file handler (training.log)
     file_handler = logging.FileHandler(log_dir / log_filename)
     file_handler.setLevel(file_level)
     file_formatter = TrainingFormatter(use_color=False)  # No color in file
     file_handler.setFormatter(file_formatter)
     training_logger.addHandler(file_handler)
-    
+
+    # Detailed timestamped log handler (optional)
+    if create_detailed_log and model_type:
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        detailed_log_filename = f"{model_type}_{timestamp}.log"
+        detailed_handler = logging.FileHandler(log_dir / detailed_log_filename)
+        detailed_handler.setLevel(logging.DEBUG)  # Always use DEBUG for detailed log
+        detailed_formatter = TrainingFormatter(use_color=False)
+        detailed_handler.setFormatter(detailed_formatter)
+        training_logger.addHandler(detailed_handler)
+
+        training_logger.info(f"Detailed training log: {log_dir / detailed_log_filename}")
+
     # Prevent propagation to root logger
     training_logger.propagate = False
-    
+
     training_logger.info(f"Training logger configured: {log_dir / log_filename}")
-    
+
     return training_logger
 
 

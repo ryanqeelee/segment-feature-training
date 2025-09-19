@@ -185,6 +185,18 @@ class MVTecInstanceDataset(Dataset):
         }
 
 
+def instance_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Global collate function for instance segmentation data that can be pickled"""
+    images = torch.stack([b['image'] for b in batch], dim=0)
+    masks = [b['masks'] for b in batch]
+    labels = [b['labels'] for b in batch]
+    image_id = [b['image_id'] for b in batch]
+    # Preserve category id mapping for COCO eval
+    catid_map = batch[0].get('catid_map', None)
+    orig_size = [b.get('orig_size') for b in batch]
+    return {'image': images, 'masks': masks, 'labels': labels, 'image_id': image_id, 'catid_map': catid_map, 'orig_size': orig_size}
+
+
 def create_instance_dataloader(data_root: str,
                                split: str = 'train',
                                batch_size: int = 4,
@@ -201,17 +213,6 @@ def create_instance_dataloader(data_root: str,
         image_size=image_size,
         augmentation=augmentation
     )
-    catid_map = dataset.idx_to_catid if hasattr(dataset, 'idx_to_catid') else None
-    def collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
-        images = torch.stack([b['image'] for b in batch], dim=0)
-        masks = [b['masks'] for b in batch]
-        labels = [b['labels'] for b in batch]
-        image_id = [b['image_id'] for b in batch]
-        # Preserve category id mapping for COCO eval
-        cm = batch[0].get('catid_map', catid_map)
-        orig_size = [b.get('orig_size') for b in batch]
-        return {'image': images, 'masks': masks, 'labels': labels, 'image_id': image_id, 'catid_map': cm, 'orig_size': orig_size}
-
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -220,7 +221,7 @@ def create_instance_dataloader(data_root: str,
         pin_memory=True,
         drop_last=is_training,
         persistent_workers=num_workers > 0,
-        collate_fn=collate_fn
+        collate_fn=instance_collate_fn
     )
 
 

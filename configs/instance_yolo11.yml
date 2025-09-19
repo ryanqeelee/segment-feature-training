@@ -14,28 +14,34 @@ model:
 
 dataset:
   dataset_path: ./dataset/mvtec-d2s
-  batch_size: 48
-  num_workers: 16
+  batch_size: 128               # A100可支持更大批量
+  num_workers: 16               # A100环境恢复多进程
   image_size: [640, 640]
   distributed: false
   augmentation:
     multi_scale_training: true
-    scale_range: [0.7, 1.0]
-    geometric_prob: 0.7
-    photometric_prob: 0.5
+    scale_range: [0.6, 1.0]      # A100下可用更强数据增强
+    geometric_prob: 0.8
+    photometric_prob: 0.7
 
 training:
-  epochs: 240
-  learning_rate: 0.001
-  weight_decay: 0.0001
-  eval_every_epochs: 10
+  epochs: 200                    # A100下可更快收敛
+  learning_rate: 0.002           # A100 + 大批量可用更高LR
+  weight_decay: 0.0005           # 增强正则化防止过拟合
+  eval_every_epochs: 5           # 更频繁验证
   save_every_epochs: 1
   keep_last_n_checkpoints: 20
-  use_mixed_precision: true
+  use_mixed_precision: true      # A100 FP16性能更好
   gradient_clipping: 1.0
 
-  warmup_steps: 1500
+  warmup_steps: 1000             # 大LR需要warmup
   lr_scheduler: "cosine_with_warmup"
+
+  # A100训练策略 - 立即端到端训练
+  training_strategy: "progressive"
+  freeze_backbone_epochs: 0        # 不冻结backbone
+  partial_unfreeze_epochs: 0       # 直接全解冻
+  # 从第1个epoch就开始端到端训练
 
   loss_weights:
     loss_ce: 1.0
