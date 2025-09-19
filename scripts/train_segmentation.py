@@ -309,6 +309,7 @@ def create_model_and_optimizer(config: Dict[str, Any], args, device):
             num_queries=model_config.get('num_queries', 100),
             head_d_model=head_d_model,
             head_num_layers=head_num_layers,
+            config_path=args.config if args.config else None
         )
     
     # Move model to device
@@ -484,33 +485,39 @@ def run_training(args, config: Dict[str, Any]):
     # Setup device
     device = torch.device('cuda' if torch.cuda.is_available() and not args.no_cuda else 'cpu')
     logger.info(f"Using device: {device}")
-    
+
     # Create model
     if args.distributed:
         model = create_model_and_optimizer(config, args, device).module
     else:
         model = create_model_and_optimizer(config, args, device)
-    
+
     # Create data loaders
     train_loader, val_loader = create_dataloaders(config, args)
-    
+
+    # Ensure scheduler sees accurate step count
+    training_config = config.setdefault('training', {})
+    if train_loader is not None:
+        training_config['steps_per_epoch'] = len(train_loader)
+
     # Create training controller
     trainer = create_training_controller(model, config, args)
-    
+
     # Print training summary
     if not args.distributed or args.rank == 0:
         print_training_summary(args, config, model, train_loader)
-    
+
     if args.dry_run:
         logger.info("Dry run completed - exiting without training")
         return
-    
+
     # Start training
     try:
         logger.info("🚀 Starting training process...")
         # Get effective model type (same logic as in create_model_and_optimizer)
         model_config = config.get('model', {})
         effective_model_type = args.model_type or model_config.get('type', 'instance_eomt')
+        total_epochs = args.epochs or training_config.get('epochs', config.get('training', {}).get('epochs', 10))
 
         if effective_model_type in ('instance_mask2former', 'instance_eomt'):
             # Minimal training loop for instance trainer
@@ -519,7 +526,7 @@ def run_training(args, config: Dict[str, Any]):
             model.to(device)
             from pycocotools.coco import COCO
             coco_gt = COCO(str(Path(args.dataset_path) / 'annotations' / 'instances_val.json'))
-            epochs = args.epochs or config.get('training', {}).get('epochs', 10)
+            epochs = total_epochs
             eval_every = config.get('training', {}).get('eval_every_epochs', 0)
             # Checkpoint setup
             training_cfg = config.get('training', {})
@@ -588,7 +595,7 @@ def run_training(args, config: Dict[str, Any]):
                     best_map = float('-inf')
 
             for epoch in range(start_epoch, epochs):
-                train_metrics = trainer.train_one_epoch(train_loader, epoch)
+                train_metrics = trainer.train_one_epoch(train_loader, epoch, total_epochs=epochs)
                 history.setdefault('train_loss', []).append(train_metrics['loss'])
                 logger.info(f"Epoch {epoch+1}/{epochs} - Train Loss: {train_metrics['loss']:.4f}")
                 # Validation schedule: every eval_every epochs if >0, otherwise only final epoch

@@ -118,8 +118,10 @@ class InstanceSegModel(nn.Module):
         return outputs
 
     def get_parameter_groups(self, base_lr: float = 1e-4) -> List[Dict]:
+        backbone_params = list(self.backbone.parameters())
+        backbone_param_ids = {id(p) for p in backbone_params}
         param_groups = [
-            { 'params': self.backbone.parameters(), 'lr': base_lr * 0.1, 'name': 'backbone' }
+            { 'params': backbone_params, 'lr': base_lr * 0.1, 'name': 'backbone' }
         ]
         
         # 添加neck组件参数 (如果存在)
@@ -128,7 +130,12 @@ class InstanceSegModel(nn.Module):
             param_groups.append({ 'params': neck_params, 'lr': base_lr * 1.0, 'name': 'neck' })
         
         # 头部参数
-        param_groups.append({ 'params': self.head.parameters(), 'lr': base_lr * 2.0, 'name': 'head' })
+        head_params = [
+            p for p in self.head.parameters()
+            if p.requires_grad and id(p) not in backbone_param_ids
+        ]
+        if head_params:
+            param_groups.append({ 'params': head_params, 'lr': base_lr * 2.0, 'name': 'head' })
 
         return param_groups
 

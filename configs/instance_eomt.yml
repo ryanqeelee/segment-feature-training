@@ -3,8 +3,8 @@ model:
   num_classes: 60
   num_queries: 100
   head:
-    d_model: 192
-    mask_feature_dim: 88
+    d_model: 256
+    mask_feature_dim: 256
     num_injection_layers: 2
     patch_size: 16
     use_masked_attention: true
@@ -35,6 +35,13 @@ training:
 
   warmup_steps: 2000
   lr_scheduler: "cosine_with_warmup"
+
+  validation:
+    max_batches: null
+
+  retrieval_monitor:
+    enabled: true
+    fuse: concat
 
   loss_weights:
     loss_ce: 1.0

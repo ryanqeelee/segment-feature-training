@@ -115,10 +115,12 @@ class InstanceTrainer:
         self.scaler = scaler or GradScaler(enabled=True)
         self.scheduler = scheduler  # Fixed: Add scheduler support
 
+        training_cfg: Dict[str, Any] = config.get('training', {}) if config else {}
+
         # 从配置文件读取损失权重
         loss_weights: Dict[str, float] = {}
-        if config and 'training' in config and 'loss_weights' in config['training']:
-            loss_config = config['training']['loss_weights']
+        if 'loss_weights' in training_cfg:
+            loss_config = training_cfg['loss_weights']
             loss_weights = {
                 'loss_ce': loss_config.get('loss_ce', 2.0),
                 'loss_mask': loss_config.get('loss_mask', 5.0),
@@ -131,12 +133,11 @@ class InstanceTrainer:
 
         # 🔧 专家建议：从配置文件加载推理参数，便于调优
         self.mask_annealing_cfg: Dict[str, Any] = {}
-        if config and 'training' in config and isinstance(config['training'], dict):
-            if 'mask_annealing' in config['training'] and isinstance(config['training']['mask_annealing'], dict):
-                self.mask_annealing_cfg = config['training']['mask_annealing']
+        if isinstance(training_cfg.get('mask_annealing'), dict):
+            self.mask_annealing_cfg = training_cfg['mask_annealing']
 
-        if config and 'training' in config and 'inference' in config['training']:
-            inference_config = config['training']['inference']
+        if 'inference' in training_cfg:
+            inference_config = training_cfg['inference']
             self.objectness_threshold = inference_config.get('objectness_threshold', 0.1)
             self.top_k_queries = inference_config.get('top_k_queries', 100)
             self.mask_binary_threshold = inference_config.get('mask_binary_threshold', 0.3)
@@ -150,16 +151,29 @@ class InstanceTrainer:
 
         # 默认开启 objectness 监控，可在配置中关闭
         self.monitor_objectness = True
-        if config and 'training' in config and isinstance(config['training'], dict):
-            metrics_cfg = config['training'].get('metrics', {})
-            if isinstance(metrics_cfg, dict):
-                self.monitor_objectness = bool(metrics_cfg.get('monitor_objectness', True))
+        metrics_cfg = training_cfg.get('metrics', {})
+        if isinstance(metrics_cfg, dict):
+            self.monitor_objectness = bool(metrics_cfg.get('monitor_objectness', True))
+
+        validation_cfg = training_cfg.get('validation', {}) if isinstance(training_cfg.get('validation'), dict) else {}
+        max_batches_cfg = validation_cfg.get('max_batches')
+        self.max_val_batches: Optional[int] = None
+        if max_batches_cfg is not None:
+            try:
+                max_batches_val = int(max_batches_cfg)
+                self.max_val_batches = max_batches_val if max_batches_val > 0 else None
+            except (TypeError, ValueError):
+                self.max_val_batches = None
+
+        retrieval_cfg = training_cfg.get('retrieval_monitor', {}) if isinstance(training_cfg.get('retrieval_monitor'), dict) else {}
+        self.enable_retrieval_monitor = bool(retrieval_cfg.get('enabled', False))
+        self.retrieval_fuse_mode = str(retrieval_cfg.get('fuse', 'concat'))
 
         # 根据模型类型选择损失函数
         if (hasattr(model, 'head_type') and model.head_type == 'eomt') or hasattr(model, 'use_eomt_wrapper'):
             layer_weights = None
-            if config and 'training' in config and 'loss_weights' in config['training']:
-                layer_weights = config['training']['loss_weights'].get('layer_weights')
+            if 'loss_weights' in training_cfg:
+                layer_weights = training_cfg['loss_weights'].get('layer_weights')
 
             self.criterion = model.head.get_loss_function(layer_weights=layer_weights)
             if isinstance(self.criterion, EoMTLoss):
@@ -265,7 +279,7 @@ class InstanceTrainer:
             pbar.set_postfix(postfix, refresh=False)
 
             # Fix: Clear GPU cache periodically to prevent memory buildup
-            if steps % 50 == 0:
+            if steps % 50 == 0 and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
         avg_loss = total_loss / max(steps, 1)
@@ -292,6 +306,8 @@ class InstanceTrainer:
         batch: Dict[str, Any],
         image_ids: List[int],
         debug_accumulator: Optional[Dict[str, Any]] = None,
+        retrieval_features: Optional[torch.Tensor] = None,
+        retrieval_store: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         # 处理EoMT多层输出：使用最后一层进行验证
         # 🔥 处理Class-Agnostic版本 (专家建议)
@@ -307,6 +323,8 @@ class InstanceTrainer:
         results: List[Dict[str, Any]] = []
         B, Q, h, w = mask_logits.shape
         cat_maps = batch.get('catid_map') or batch.get('idx_to_catid') or {}
+        if retrieval_features is not None and retrieval_features.dim() == 3:
+            retrieval_features = retrieval_features.detach().cpu()
         for b in range(B):
             probs, cls_ids = fg_probs[b].max(dim=-1)
             # 🚀 验证加速：限制mask尺寸，避免大图上采样开销
@@ -397,6 +415,16 @@ class InstanceTrainer:
                 kept_masks.append(m)
                 kept_cats.append(cat_id)
                 kept_scores.append(score)
+                if retrieval_features is not None and retrieval_store is not None:
+                    try:
+                        feat_vec = retrieval_features[b, q]
+                        retrieval_store.append({
+                            'category_id': cat_id,
+                            'feature': feat_vec.clone(),
+                            'score': score,
+                        })
+                    except Exception:
+                        pass
 
             kept_count = len(kept_masks)
 
@@ -459,19 +487,35 @@ class InstanceTrainer:
             'image_count': 0,
             'total_predictions': 0,
         }
+        retrieval_samples: Optional[List[Dict[str, Any]]] = None
 
         with torch.no_grad():
-            # 🚀 验证优化：限制验证样本数量，加速验证过程
-            max_val_batches = 50  # 进一步减少到50个batch（约1600张图）
+            # 🚀 验证优化：允许通过配置限制验证batch数
+            max_val_batches = self.max_val_batches
+            retrieval_samples = [] if self.enable_retrieval_monitor else None
             for batch_idx, batch in enumerate(tqdm(loader, desc="Validating", leave=False)):
-                if batch_idx >= max_val_batches:
-                    print(f"⚠️ 验证优化：限制在{max_val_batches}个batch（约{max_val_batches*32}张图）以加速验证")
+                if max_val_batches is not None and batch_idx >= max_val_batches:
+                    print(f"⚠️ 验证优化：仅评估前 {max_val_batches} 个batch以控制时长")
                     break
                 images = batch['image'].to(self.device, non_blocking=True)
                 image_ids = batch['image_id'] if isinstance(batch['image_id'], list) else batch['image_id'].tolist()
                 outputs = self.model(images)
 
-                res = self._to_coco_results(outputs, batch, image_ids, debug_accumulator=debug_stats)
+                retrieval_feats = None
+                if retrieval_samples is not None and hasattr(self.model, 'head') and hasattr(self.model.head, 'get_retrieval_features'):
+                    try:
+                        retrieval_feats = self.model.head.get_retrieval_features(outputs, fuse=self.retrieval_fuse_mode)
+                    except Exception:
+                        retrieval_feats = None
+
+                res = self._to_coco_results(
+                    outputs,
+                    batch,
+                    image_ids,
+                    debug_accumulator=debug_stats,
+                    retrieval_features=retrieval_feats,
+                    retrieval_store=retrieval_samples,
+                )
                 all_results.extend(res)
 
                 if should_monitor_objectness:
@@ -506,6 +550,53 @@ class InstanceTrainer:
                 logger.info("   ✅ 发现双峰分布趋势，模型学习良好")
             elif high_conf_ratio < 0.1:
                 logger.info("   📈 模型还在学习中，置信度偏低是正常的")
+
+        retrieval_metrics: Dict[str, float] = {}
+        if self.enable_retrieval_monitor and retrieval_samples:
+            features = torch.stack([item['feature'] for item in retrieval_samples], dim=0)
+            norms = features.norm(dim=-1)
+            norm_mean = float(norms.mean().item())
+            norm_std = float(norms.std(unbiased=False).item()) if norms.numel() > 1 else 0.0
+
+            class_to_feats: Dict[int, List[torch.Tensor]] = defaultdict(list)
+            for sample in retrieval_samples:
+                class_to_feats[sample['category_id']].append(sample['feature'])
+
+            intra_values: List[float] = []
+            centroids: Dict[int, torch.Tensor] = {}
+            for cat_id, feat_list in class_to_feats.items():
+                stacked = torch.stack(feat_list, dim=0)
+                centroid = stacked.mean(dim=0)
+                centroids[cat_id] = centroid
+                if stacked.size(0) > 1:
+                    intra = (stacked - centroid).norm(dim=-1).mean().item()
+                    intra_values.append(intra)
+            intra_mean = float(sum(intra_values) / len(intra_values)) if intra_values else 0.0
+
+            inter_dist = 0.0
+            if len(centroids) > 1:
+                centroid_stack = torch.stack(list(centroids.values()), dim=0)
+                centroid_stack = torch.nn.functional.normalize(centroid_stack, dim=-1)
+                similarity = centroid_stack @ centroid_stack.t()
+                mask = ~torch.eye(similarity.size(0), dtype=torch.bool)
+                off_diag = similarity[mask]
+                inter_dist = float((1.0 - off_diag).mean().item()) if off_diag.numel() > 0 else 0.0
+
+            retrieval_metrics = {
+                'retrieval_samples': len(retrieval_samples),
+                'retrieval_norm_mean': norm_mean,
+                'retrieval_norm_std': norm_std,
+                'retrieval_intra_mean': intra_mean,
+                'retrieval_inter_dist': inter_dist,
+            }
+            logger.info(
+                "Retrieval monitor: samples=%d, norm=%.3f±%.3f, intra=%.3f, inter=%.3f",
+                len(retrieval_samples),
+                norm_mean,
+                norm_std,
+                intra_mean,
+                inter_dist,
+            )
 
         # 🔍 关键诊断：检查COCO评估输入
         print(f"🔍 COCO评估诊断:")
@@ -605,4 +696,6 @@ class InstanceTrainer:
             f"area={debug_stats['filtered_area']}, nms={debug_stats['filtered_nms']}) "
             f"mean_conf={avg_fg_conf:.3f}, mean_bg={avg_bg_prob:.3f}"
         )
+        if retrieval_metrics:
+            metrics.update(retrieval_metrics)
         return metrics
