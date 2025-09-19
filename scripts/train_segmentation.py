@@ -30,6 +30,7 @@ project_root = script_dir.parent
 sys.path.insert(0, str(project_root / 'src'))
 
 from models.instance.model import InstanceSegModel
+from models.instance.yolo11_seg_model import YOLO11SegInstanceModel
 from data.mvtec_instance_dataset import create_instance_dataloaders
 from training.instance_trainer import InstanceTrainer
 from utils.logging_utils import setup_training_logger
@@ -62,7 +63,7 @@ def parse_arguments():
         '--model-type',
         type=str,
         default=None,
-        choices=['instance_mask2former', 'instance_eomt', 'training', 'production', 'lightweight', 'pure_linear_probing', 'legacy'],
+        choices=['instance_mask2former', 'instance_eomt', 'instance_yolo11', 'training', 'production', 'lightweight', 'pure_linear_probing', 'legacy'],
         help='Model configuration type (overrides config file if specified)'
     )
     
@@ -273,32 +274,42 @@ def create_model_and_optimizer(config: Dict[str, Any], args, device):
 
     logger.info(f"Creating {model_type} model with {num_classes} classes")
     
-    # Create model (instance pipeline only)
-    if model_type == 'instance_mask2former':
-        head_type = 'mask2former'
-    elif model_type == 'instance_eomt':
-        head_type = 'eomt'
+    if model_type == 'instance_yolo11':
+        head_cfg = model_config.get('head', {}) if isinstance(model_config.get('head', {}), dict) else {}
+        model = YOLO11SegInstanceModel(
+            num_classes=num_classes,
+            num_queries=model_config.get('num_queries', 100),
+            proto_channels=head_cfg.get('proto_channels', 32),
+            width_mult=head_cfg.get('width_mult', 0.75),
+            embedding_dim=head_cfg.get('embedding_dim', 256),
+        )
     else:
-        head_type = 'mask2former'
-    head_cfg = model_config.get('head', {}) if isinstance(model_config.get('head', {}), dict) else {}
+        # Create model (instance pipeline only)
+        if model_type == 'instance_mask2former':
+            head_type = 'mask2former'
+        elif model_type == 'instance_eomt':
+            head_type = 'eomt'
+        else:
+            head_type = 'mask2former'
+        head_cfg = model_config.get('head', {}) if isinstance(model_config.get('head', {}), dict) else {}
 
-    # EoMT特定配置处理
-    if head_type == 'eomt':
-        # 对EoMT，优先使用num_injection_layers，回退到num_layers
-        head_num_layers = head_cfg.get('num_injection_layers', head_cfg.get('num_layers', 2))
-        head_d_model = head_cfg.get('d_model', 128)  # EoMT默认128
-    else:
-        # Mask2Former使用传统配置
-        head_num_layers = head_cfg.get('num_layers', 3)
-        head_d_model = head_cfg.get('d_model', 256)  # Mask2Former默认256
+        # EoMT特定配置处理
+        if head_type == 'eomt':
+            # 对EoMT，优先使用num_injection_layers，回退到num_layers
+            head_num_layers = head_cfg.get('num_injection_layers', head_cfg.get('num_layers', 2))
+            head_d_model = head_cfg.get('d_model', 128)  # EoMT默认128
+        else:
+            # Mask2Former使用传统配置
+            head_num_layers = head_cfg.get('num_layers', 3)
+            head_d_model = head_cfg.get('d_model', 256)  # Mask2Former默认256
 
-    model = InstanceSegModel(
-        head_type=head_type,
-        num_classes=num_classes,
-        num_queries=model_config.get('num_queries', 100),
-        head_d_model=head_d_model,
-        head_num_layers=head_num_layers,
-    )
+        model = InstanceSegModel(
+            head_type=head_type,
+            num_classes=num_classes,
+            num_queries=model_config.get('num_queries', 100),
+            head_d_model=head_d_model,
+            head_num_layers=head_num_layers,
+        )
     
     # Move model to device
     model = model.to(device)
@@ -379,7 +390,7 @@ def create_training_controller(model, config: Dict[str, Any], args):
     })
     
     # Create trainer
-    if args.model_type in ('instance_mask2former', 'instance_eomt'):
+    if args.model_type in ('instance_mask2former', 'instance_eomt', 'instance_yolo11'):
         # Simple AdamW with model parameter groups
         base_lr = training_config.get('learning_rate', 1e-4)
         param_groups = model.get_parameter_groups(base_lr)

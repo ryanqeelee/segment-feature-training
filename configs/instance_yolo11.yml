@@ -1,0 +1,57 @@
+# configs/instance_yolo11.yml
+# YOLO11 实例分割训练配置
+# 目标：适配低算力设备的分割+检索流程
+# RELEVANT FILES:scripts/train_segmentation.py,src/models/instance/yolo11_seg_model.py
+
+model:
+  type: instance_yolo11
+  num_classes: 60
+  num_queries: 100
+  head:
+    width_mult: 0.75
+    proto_channels: 32
+    embedding_dim: 256
+
+dataset:
+  dataset_path: ./dataset/mvtec-d2s
+  batch_size: 48
+  num_workers: 16
+  image_size: [640, 640]
+  distributed: false
+  augmentation:
+    multi_scale_training: true
+    scale_range: [0.7, 1.1]
+    geometric_prob: 0.7
+    photometric_prob: 0.5
+
+training:
+  epochs: 240
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  eval_every_epochs: 10
+  save_every_epochs: 1
+  keep_last_n_checkpoints: 20
+  use_mixed_precision: true
+  gradient_clipping: 1.0
+
+  warmup_steps: 1500
+  lr_scheduler: "cosine_with_warmup"
+
+  loss_weights:
+    loss_ce: 1.0
+    loss_mask: 8.0
+    loss_dice: 8.0
+
+  inference:
+    objectness_threshold: 0.05
+    top_k_queries: 80
+    mask_binary_threshold: 0.15
+    min_area_ratio: 0.0002
+
+logging:
+  log_dir: ./logs
+  tensorboard_dir: ./runs
+
+paths:
+  checkpoint_dir: ./checkpoints/yolo11
+  log_dir: ./logs/yolo11
