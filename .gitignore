@@ -11,3 +11,4 @@ checkpoints/
 nohup.out
 outputs/
 runs/
+models/
