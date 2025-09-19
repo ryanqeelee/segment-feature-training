@@ -306,6 +306,10 @@ class EoMTHead(nn.Module):
 
         self._reset_parameters()
 
+    @staticmethod
+    def _l2_normalize(tensor: torch.Tensor) -> torch.Tensor:
+        return F.normalize(tensor, p=2, dim=-1, eps=1e-6)
+
     def _reset_parameters(self) -> None:
         nn.init.trunc_normal_(self.query_embed.weight, std=0.02)
         nn.init.trunc_normal_(self.query_pos, std=0.02)
@@ -347,11 +351,16 @@ class EoMTHead(nn.Module):
         mask_features = self.mask_upsample(self.patch_proj(patch_map))
         scale = math.sqrt(self.mask_feature_dim)
         mask_logits = torch.einsum("bqc,bdhw->bqhw", mask_embedding, mask_features) / scale
-        retrieval_query_features = query_features
-        retrieval_queries_768 = queries_768
-        if self.feature_norm:
-            retrieval_query_features = F.normalize(retrieval_query_features, p=2, dim=-1)
-            retrieval_queries_768 = F.normalize(retrieval_queries_768, p=2, dim=-1)
+        retrieval_query_features = (
+            self._l2_normalize(query_features)
+            if self.feature_norm
+            else query_features
+        )
+        retrieval_queries_768 = (
+            self._l2_normalize(queries_768)
+            if self.feature_norm
+            else queries_768
+        )
         return mask_logits, class_logits, retrieval_query_features, retrieval_queries_768
 
     def _build_attention_mask(
@@ -540,9 +549,9 @@ class EoMTHead(nn.Module):
         query_feats = outputs["query_features"][-1]
         backbone_tokens = outputs["query_backbone_tokens"][-1]
 
-        # Ensure individual embeddings are normalized for retrieval stability
-        query_feats = F.normalize(query_feats, p=2, dim=-1)
-        backbone_tokens = F.normalize(backbone_tokens, p=2, dim=-1)
+        if self.feature_norm:
+            query_feats = self._l2_normalize(query_feats)
+            backbone_tokens = self._l2_normalize(backbone_tokens)
 
         if fuse == "concat":
             fused = torch.cat([query_feats, backbone_tokens], dim=-1)
@@ -553,8 +562,7 @@ class EoMTHead(nn.Module):
         else:
             raise ValueError(f"Unknown fuse mode: {fuse}")
 
-        fused = F.normalize(fused, p=2, dim=-1)
-        return fused
+        return self._l2_normalize(fused)
 
     def get_loss_function(self, layer_weights: Optional[List[float]] = None) -> EoMTLoss:
         matcher = EoMTHungarianMatcher()

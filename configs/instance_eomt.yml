@@ -9,7 +9,7 @@ model:
     patch_size: 16
     use_masked_attention: true
     injection_start_block: 8
-    feature_norm: true
+    feature_norm: false
 
 dataset:
   dataset_path: ./dataset/mvtec-d2s
@@ -38,8 +38,8 @@ training:
 
   loss_weights:
     loss_ce: 1.0
-    loss_mask: 10.0
-    loss_dice: 10.0
+    loss_mask: 6.0
+    loss_dice: 6.0
 
   mask_annealing:
     enabled: true
