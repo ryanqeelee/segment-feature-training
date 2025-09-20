@@ -614,6 +614,7 @@ def run_training(args, config: Dict[str, Any]):
                     (isinstance(eval_every, int) and eval_every > 0 and (epoch + 1) % eval_every == 0)
                     or (epoch == epochs - 1)
                 )
+                val_metrics_for_adjust: Dict[str, float] = {}
                 if do_validate:
                     metrics = trainer.validate(val_loader, coco_gt)
                     if epoch == epochs - 1 and (not eval_every or eval_every <= 0):
@@ -643,12 +644,15 @@ def run_training(args, config: Dict[str, Any]):
                         }, is_best=is_best)
                     except Exception as e:
                         logger.warning(f"Checkpoint save failed at epoch {epoch+1}: {e}")
+                    val_metrics_for_adjust = metrics
                 # Periodic save even if not validated this epoch
                 elif isinstance(save_every, int) and save_every > 0 and (epoch + 1) % save_every == 0:
                     try:
                         _save_ckpt(epoch + 1, { 'train_loss': float(train_metrics.get('loss', 0.0)) }, is_best=False)
                     except Exception as e:
                         logger.warning(f"Periodic checkpoint save failed at epoch {epoch+1}: {e}")
+                if hasattr(trainer, 'auto_adjust_after_epoch'):
+                    trainer.auto_adjust_after_epoch(train_metrics, val_metrics_for_adjust, epoch, epochs)
             # Ensure final checkpoint is saved
             try:
                 _save_ckpt(epochs, {

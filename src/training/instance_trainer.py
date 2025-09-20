@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 import logging
 from typing import Dict, List, Optional, Any
 
@@ -21,6 +21,7 @@ from eval.coco_instance_eval import evaluate_coco_instance
 from pycocotools.mask import encode as mask_encode
 import numpy as np
 from models.instance.eomt_head import EoMTLoss
+import math
 
 
 class InstanceLoss(nn.Module):
@@ -114,8 +115,13 @@ class InstanceTrainer:
         self.device = device
         self.scaler = scaler or GradScaler(enabled=True)
         self.scheduler = scheduler  # Fixed: Add scheduler support
+        self.param_groups_by_name: Dict[str, List[Dict[str, Any]]] = {}
+        for group in self.optimizer.param_groups:
+            name = group.get('name', 'default')
+            self.param_groups_by_name.setdefault(name, []).append(group)
 
         training_cfg: Dict[str, Any] = config.get('training', {}) if config else {}
+        self.base_lr = float(training_cfg.get('learning_rate', 1e-4))
 
         # 从配置文件读取损失权重
         loss_weights: Dict[str, float] = {}
@@ -155,6 +161,30 @@ class InstanceTrainer:
         if isinstance(metrics_cfg, dict):
             self.monitor_objectness = bool(metrics_cfg.get('monitor_objectness', True))
 
+        auto_adjust_cfg = training_cfg.get('auto_adjust', {}) if isinstance(training_cfg.get('auto_adjust'), dict) else {}
+        self.auto_adjust_enabled = bool(auto_adjust_cfg.get('enabled', False))
+        self.auto_adjust_cfg = auto_adjust_cfg
+        self.auto_target_conf = float(auto_adjust_cfg.get('target_mean_conf', 0.2))
+        self.auto_ce_max = float(auto_adjust_cfg.get('ce_weight_max', 3.5))
+        self.auto_mask_min = float(auto_adjust_cfg.get('mask_weight_min', 3.0))
+        self.auto_mask_max = float(auto_adjust_cfg.get('mask_weight_max', 6.0))
+        self.auto_lr_decay = float(auto_adjust_cfg.get('lr_decay', 0.7))
+        self.auto_min_head_lr = float(auto_adjust_cfg.get('min_head_lr', self.base_lr * 0.3))
+        self.auto_min_kept = float(auto_adjust_cfg.get('min_kept_queries', 3.0))
+        self.auto_max_kept = float(auto_adjust_cfg.get('max_kept_queries', 8.0))
+        self.auto_enable_mask_anneal = bool(auto_adjust_cfg.get('enable_mask_annealing', True))
+        self.auto_enable_mask_anneal_conf = float(auto_adjust_cfg.get('enable_mask_anneal_conf', 0.25))
+        self.auto_mask_anneal_span = int(auto_adjust_cfg.get('mask_anneal_span', 50))
+        self.auto_mask_loss_patience = int(auto_adjust_cfg.get('mask_loss_patience', 4))
+
+        self.auto_state: Dict[str, Any] = {
+            'mask_loss_history': deque(maxlen=max(3, self.auto_mask_loss_patience + 1)),
+            'mean_conf_history': deque(maxlen=5),
+            'kept_history': deque(maxlen=5),
+            'mask_anneal_active': False,
+            'mask_anneal_start_epoch': None,
+        }
+
         validation_cfg = training_cfg.get('validation', {}) if isinstance(training_cfg.get('validation'), dict) else {}
         max_batches_cfg = validation_cfg.get('max_batches')
         self.max_val_batches: Optional[int] = None
@@ -193,19 +223,21 @@ class InstanceTrainer:
     def train_one_epoch(self, loader: DataLoader, epoch: int, total_epochs: Optional[int] = None) -> Dict[str, float]:
         self.model.train()
 
-        # 设置mask annealing (如果是EoMT模型)
-        if hasattr(self.model, 'head_type') and self.model.head_type == 'eomt' and total_epochs is not None:
-            if hasattr(self.model.head, 'set_mask_annealing'):
-                strategy = self.mask_annealing_cfg.get('strategy', 'linear')
-                start_epoch = int(self.mask_annealing_cfg.get('start_epoch', 0))
-                end_epoch = self.mask_annealing_cfg.get('end_epoch', total_epochs)
-                self.model.head.set_mask_annealing(
-                    epoch,
-                    total_epochs,
-                    annealing_type=strategy,
-                    start_epoch=start_epoch,
-                    end_epoch=end_epoch,
-                )
+        if hasattr(self.model, 'head_type') and self.model.head_type == 'eomt':
+            if self.auto_adjust_enabled and self.auto_state.get('mask_anneal_active'):
+                self._apply_auto_mask_annealing(epoch)
+            elif total_epochs is not None and self.mask_annealing_cfg.get('enabled', False):
+                if hasattr(self.model.head, 'set_mask_annealing'):
+                    strategy = self.mask_annealing_cfg.get('strategy', 'linear')
+                    start_epoch = int(self.mask_annealing_cfg.get('start_epoch', 0))
+                    end_epoch = self.mask_annealing_cfg.get('end_epoch', total_epochs)
+                    self.model.head.set_mask_annealing(
+                        epoch,
+                        total_epochs,
+                        annealing_type=strategy,
+                        start_epoch=start_epoch,
+                        end_epoch=end_epoch,
+                    )
 
         total_loss = 0.0
         steps = 0
@@ -286,6 +318,9 @@ class InstanceTrainer:
         head_lr = next((group['lr'] for group in self.optimizer.param_groups if group.get('name') == 'head'), self.optimizer.param_groups[-1]['lr'])
 
         logger = logging.getLogger('training')
+        avg_loss_ce = float('nan')
+        avg_loss_mask = float('nan')
+        avg_loss_dice = float('nan')
         if self.use_eomt_loss:
             avg_loss_ce = logging_loss_ce / max(steps, 1)
             avg_loss_mask = logging_loss_mask / max(steps, 1)
@@ -298,7 +333,119 @@ class InstanceTrainer:
         else:
             logger.info(f"Epoch {epoch+1}: train_loss={avg_loss:.4f} lr_head={head_lr:.6f}")
 
-        return {'loss': avg_loss}
+        epoch_stats = {'loss': avg_loss}
+        if self.use_eomt_loss:
+            epoch_stats.update({
+                'loss_ce': avg_loss_ce,
+                'loss_mask': avg_loss_mask,
+                'loss_dice': avg_loss_dice,
+            })
+        return epoch_stats
+
+    def auto_adjust_after_epoch(self, train_stats: Dict[str, float], val_metrics: Dict[str, float], epoch: int, total_epochs: int) -> None:
+        if not self.auto_adjust_enabled:
+            return
+
+        logger = logging.getLogger('training')
+        mask_loss = train_stats.get('loss_mask')
+        if mask_loss is not None and math.isfinite(mask_loss):
+            self.auto_state['mask_loss_history'].append(float(mask_loss))
+
+        mean_conf = val_metrics.get('mean_conf')
+        if mean_conf is not None and math.isfinite(mean_conf):
+            self.auto_state['mean_conf_history'].append(float(mean_conf))
+
+        avg_kept = val_metrics.get('avg_kept')
+        if avg_kept is not None and math.isfinite(avg_kept):
+            self.auto_state['kept_history'].append(float(avg_kept))
+
+        # Learning rate decay when mask loss keeps rising
+        mask_hist = self.auto_state['mask_loss_history']
+        if len(mask_hist) >= self.auto_mask_loss_patience:
+            if all(mask_hist[-i] > mask_hist[-i - 1] for i in range(1, self.auto_mask_loss_patience)):
+                if self._decay_learning_rates():
+                    logger.info("AutoAdjust: mask loss rising, decayed learning rates")
+                    mask_hist.clear()
+
+        # Adjust classification weight if confidence too low
+        if self.use_eomt_loss and mean_conf is not None and math.isfinite(mean_conf):
+            current_ce = float(self.criterion.weight_dict.get('loss_ce', 2.0))
+            if mean_conf < self.auto_target_conf - 0.05 and current_ce < self.auto_ce_max:
+                new_ce = min(self.auto_ce_max, current_ce + 0.2)
+                if new_ce > current_ce:
+                    self.criterion.weight_dict['loss_ce'] = new_ce
+                    logger.info(f"AutoAdjust: increased loss_ce weight to {new_ce:.2f} (mean_conf={mean_conf:.3f})")
+            elif mean_conf > self.auto_target_conf + 0.1 and mask_loss is not None and math.isfinite(mask_loss) and mask_loss > 1.0:
+                mask_w = float(self.criterion.weight_dict.get('loss_mask', 4.0))
+                dice_w = float(self.criterion.weight_dict.get('loss_dice', 4.0))
+                if mask_w < self.auto_mask_max:
+                    new_mask = min(self.auto_mask_max, mask_w + 0.2)
+                    self.criterion.weight_dict['loss_mask'] = new_mask
+                    logger.info(f"AutoAdjust: increased loss_mask weight to {new_mask:.2f}")
+                if dice_w < self.auto_mask_max:
+                    new_dice = min(self.auto_mask_max, dice_w + 0.2)
+                    self.criterion.weight_dict['loss_dice'] = new_dice
+                    logger.info(f"AutoAdjust: increased loss_dice weight to {new_dice:.2f}")
+
+        # Adjust inference thresholds for next validation
+        if avg_kept is not None and math.isfinite(avg_kept):
+            if avg_kept < self.auto_min_kept and getattr(self, 'objectness_threshold', 0.02) > 0.01:
+                self.objectness_threshold = float(max(0.01, self.objectness_threshold - 0.005))
+                self.mask_binary_threshold = float(max(0.05, self.mask_binary_threshold - 0.005))
+                logger.info(
+                    f"AutoAdjust: relaxed thresholds -> objectness={self.objectness_threshold:.3f}, mask={self.mask_binary_threshold:.3f}"
+                )
+            elif avg_kept > self.auto_max_kept and getattr(self, 'objectness_threshold', 0.02) < 0.2:
+                self.objectness_threshold = float(min(0.2, self.objectness_threshold + 0.005))
+                self.mask_binary_threshold = float(min(0.3, self.mask_binary_threshold + 0.005))
+                logger.info(
+                    f"AutoAdjust: tightened thresholds -> objectness={self.objectness_threshold:.3f}, mask={self.mask_binary_threshold:.3f}"
+                )
+
+        # Consider enabling mask annealing automatically
+        if (
+            self.use_eomt_loss
+            and self.auto_enable_mask_anneal
+            and not self.auto_state.get('mask_anneal_active')
+            and mean_conf is not None
+            and mean_conf >= self.auto_enable_mask_anneal_conf
+            and mask_loss is not None
+            and math.isfinite(mask_loss)
+            and mask_loss < 1.2
+        ):
+            self.auto_state['mask_anneal_active'] = True
+            self.auto_state['mask_anneal_start_epoch'] = epoch
+            logger.info(
+                f"AutoAdjust: enabling mask annealing from epoch {epoch+1} with span {self.auto_mask_anneal_span}"
+            )
+
+    def _decay_learning_rates(self) -> bool:
+        updated = False
+        for name, groups in self.param_groups_by_name.items():
+            for group in groups:
+                current_lr = group['lr']
+                if name == 'head':
+                    new_lr = max(self.auto_min_head_lr, current_lr * self.auto_lr_decay)
+                elif name == 'backbone':
+                    new_lr = max(self.auto_min_head_lr * 0.1, current_lr * self.auto_lr_decay)
+                else:
+                    new_lr = max(self.auto_min_head_lr * 0.5, current_lr * self.auto_lr_decay)
+                if new_lr < current_lr - 1e-9:
+                    group['lr'] = new_lr
+                    group['initial_lr'] = new_lr
+                    updated = True
+        return updated
+
+    def _apply_auto_mask_annealing(self, epoch: int) -> None:
+        if not hasattr(self.model.head, 'mask_controller'):
+            return
+        start_epoch = self.auto_state.get('mask_anneal_start_epoch', epoch)
+        progress = max(0.0, (epoch - start_epoch) / max(1, self.auto_mask_anneal_span))
+        progress = min(progress, 1.0)
+        strength = 0.5 * (1.0 + math.cos(math.pi * progress))
+        self.model.head.mask_controller.set_mask_strength(float(strength))
+        if progress >= 1.0:
+            self.auto_state['mask_anneal_active'] = False
 
     def _to_coco_results(
         self,
@@ -690,6 +837,9 @@ class InstanceTrainer:
             avg_bg_prob = debug_stats['bg_prob_sum'] / debug_stats['image_count']
 
         metrics = evaluate_coco_instance(coco_gt, all_results)
+        metrics['mean_conf'] = avg_fg_conf
+        metrics['avg_bg_prob'] = avg_bg_prob
+        metrics['avg_kept'] = float(sum(kept_counts) / len(kept_counts)) if kept_counts else 0.0
         logger.info(
             f"Validation debug: preds={debug_stats['total_predictions']} "
             f"filtered(score={debug_stats['filtered_score']}, background={debug_stats['filtered_background']}, "
