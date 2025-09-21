@@ -17,6 +17,7 @@ DINOv3 Frozen Backbone Implementation for Pure Linear Probing
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from contextlib import nullcontext
 from typing import Dict, List, Optional, Union, Tuple
 import warnings
 import os
@@ -40,6 +41,9 @@ class DINOv3FrozenBackbone(nn.Module):
         extract_layers: List[int] = [2, 5, 8, 11],  # 最后4层
         input_size: int = 640,
         cache_features: bool = True,  # 缓存特征提升效率
+        finetune_last_n_blocks: int = 0,
+        finetune_norm: bool = True,
+        finetune_patch_embed: bool = False,
         device: Optional[torch.device] = None
     ):
         super().__init__()
@@ -47,6 +51,11 @@ class DINOv3FrozenBackbone(nn.Module):
         self.extract_layers = extract_layers
         self.input_size = input_size
         self.cache_features = cache_features
+        self.finetune_last_n_blocks = max(-1, int(finetune_last_n_blocks))
+        self.finetune_norm = bool(finetune_norm)
+        self.finetune_patch_embed = bool(finetune_patch_embed)
+        self.gradient_enabled = False
+        self.trainable_block_count = 0
 
         # 验证环境变量配置
         self._validate_environment_setup()
@@ -55,7 +64,7 @@ class DINOv3FrozenBackbone(nn.Module):
         self._load_pretrained_model(pretrained)
 
         # 永久冻结所有参数
-        self._freeze_permanently()
+        self._configure_trainability()
 
         # 设置为评估模式，永不改变
         self.eval()
@@ -77,7 +86,10 @@ class DINOv3FrozenBackbone(nn.Module):
         print(f"   - Model: {model_name}")
         print(f"   - Extract layers: {extract_layers}")
         print(f"   - Input size: {input_size}")
-        print(f"   - All parameters frozen permanently")
+        if self.gradient_enabled:
+            print(f"   - Fine-tuning last {self.trainable_block_count} blocks")
+        else:
+            print(f"   - All parameters frozen permanently")
 
     def _validate_environment_setup(self):
         """验证环境变量配置，确保在训练机器上的正确设置"""
@@ -216,27 +228,63 @@ class DINOv3FrozenBackbone(nn.Module):
             print(f"❌ Failed to load from torch.hub: {e}")
             raise RuntimeError(f"Cannot load DINOv3 model: {e}")
     
-    def _freeze_permanently(self):
-        """永久冻结所有参数，不可逆转"""
+    def _configure_trainability(self) -> None:
+        """根据配置冻结或解冻骨干网络的部分层"""
         for param in self.model.parameters():
             param.requires_grad = False
-        
-        # 移除所有优化器相关的状态
-        for module in self.model.modules():
-            if hasattr(module, 'training'):
-                module.training = False
-                
-        print("🔒 All parameters permanently frozen for Linear Probing")
-    
-    def train(self, mode: bool = True):
-        """覆写train方法，永远保持eval模式"""
-        if mode:
-            warnings.warn(
-                "DINOv3FrozenBackbone is designed for Linear Probing and "
-                "should always remain in eval mode. Ignoring train() call.",
-                UserWarning
+
+        blocks = self.get_transformer_blocks()
+        total_blocks = len(blocks)
+        requested_blocks = self.finetune_last_n_blocks
+        if requested_blocks < 0:
+            requested_blocks = total_blocks
+        enabled_blocks = min(requested_blocks, total_blocks) if requested_blocks > 0 else 0
+
+        self.trainable_block_count = enabled_blocks
+
+        if enabled_blocks > 0:
+            for block in blocks[-enabled_blocks:]:
+                for param in block.parameters():
+                    param.requires_grad = True
+
+        if self.finetune_norm:
+            norm_module = getattr(self.model, 'norm', None)
+            if norm_module is not None:
+                for param in norm_module.parameters():
+                    param.requires_grad = True
+
+        if self.finetune_patch_embed:
+            embeddings = getattr(self.model, 'embeddings', None)
+            patch_embed = getattr(embeddings, 'patch_embeddings', None) if embeddings is not None else None
+            if patch_embed is not None:
+                for param in patch_embed.parameters():
+                    param.requires_grad = True
+
+        self.gradient_enabled = any(p.requires_grad for p in self.model.parameters())
+
+        if self.gradient_enabled:
+            print(
+                f"🔓 Enabled fine-tuning for last {self.trainable_block_count} transformer blocks "
+                f"(norm={'on' if self.finetune_norm else 'off'}, patch_embed={'on' if self.finetune_patch_embed else 'off'})"
             )
-        return self  # 永远保持eval模式
+        else:
+            print("🔒 All parameters permanently frozen for Linear Probing")
+
+    def _grad_context(self):
+        return nullcontext() if self.gradient_enabled else torch.no_grad()
+
+    def train(self, mode: bool = True):
+        """Only enable train mode when允许梯度更新"""
+        if not self.gradient_enabled:
+            if mode:
+                warnings.warn(
+                    "DINOv3FrozenBackbone is configured as frozen; ignoring train(True) call.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            return super().train(False)
+
+        return super().train(mode)
     
     def forward(self, x: torch.Tensor) -> List[torch.Tensor]:
         """
@@ -255,20 +303,16 @@ class DINOv3FrozenBackbone(nn.Module):
             x = F.interpolate(x, size=(self.input_size, self.input_size), 
                             mode='bilinear', align_corners=False)
         
-        # 使用no_grad确保不计算梯度，提升效率
-        with torch.no_grad():
+        with self._grad_context():
             features: List[torch.Tensor] = []
 
             if getattr(self, '_backend', None) == 'hf':
-                # Transformers 模型：使用 hidden_states 作为中间层输出
                 outputs = self.model(pixel_values=x, output_hidden_states=True)
-                hidden_states = outputs.hidden_states  # tuple: [embeddings, layer1, layer2, ...]
-                # 选择目标层（对应transformer层索引），注意hidden_states[0]是 embeddings
+                hidden_states = outputs.hidden_states
                 for idx in self.extract_layers:
-                    # transformer 第 idx 层对应 hidden_states[idx+1]
-                    hs = hidden_states[idx + 1]  # [B, N, C]
+                    hs = hidden_states[idx + 1]
                     patch_tokens = hs[:, self.num_prefix_tokens:, :]
-                    feat_dim = patch_tokens.size(-1)  # 768
+                    feat_dim = patch_tokens.size(-1)
                     patch_hw = int((patch_tokens.size(1)) ** 0.5)
                     feature_map = patch_tokens.transpose(1, 2).reshape(
                         B, feat_dim, patch_hw, patch_hw
@@ -277,39 +321,31 @@ class DINOv3FrozenBackbone(nn.Module):
 
                 return features
 
-            # hub 模型分支（原始 dinov3 实现）
-            # 获取patch embeddings
-            x = self.model.patch_embed(x)  # [B, N, 768] where N = (H//16)*(W//16)
-            
-            # 添加位置编码
+            x_tokens = self.model.patch_embed(x)
+
             if hasattr(self.model, 'pos_embed'):
-                x = x + self.model.pos_embed
-            
-            # 如果有cls token，添加它
+                x_tokens = x_tokens + self.model.pos_embed
+
             if hasattr(self.model, 'cls_token'):
                 cls_tokens = self.model.cls_token.expand(B, -1, -1)
-                x = torch.cat((cls_tokens, x), dim=1)
-            
-            # 逐层提取特征
+                x_tokens = torch.cat((cls_tokens, x_tokens), dim=1)
+
             for i, layer in enumerate(self.model.blocks):
-                x = layer(x)
-                
+                x_tokens = layer(x_tokens)
+
                 if i in self.extract_layers:
-                    # 🔥 精确切片：DINOv3固定有1个CLS + 4个register tokens = 5个前缀tokens
-                    # 专家建议：使用精确切片而非动态计算
-                    tokens = x
+                    tokens = x_tokens
                     patch_tokens = tokens[:, self.num_prefix_tokens:, :]
-                    
-                    # 重塑为空间特征图
-                    feat_dim = patch_tokens.size(-1)  # 768
-                    patch_h = patch_w = int((patch_tokens.size(1)) ** 0.5)  # 40
-                    
+
+                    feat_dim = patch_tokens.size(-1)
+                    patch_h = patch_w = int((patch_tokens.size(1)) ** 0.5)
+
                     feature_map = patch_tokens.transpose(1, 2).reshape(
                         B, feat_dim, patch_h, patch_w
-                    )  # [B, 768, 40, 40]
-                    
+                    )
+
                     features.append(feature_map)
-            
+
             return features
 
     # ------------------------ Query Injection Support ---------------------
@@ -332,21 +368,22 @@ class DINOv3FrozenBackbone(nn.Module):
             return tokens, hw
 
         B = x.shape[0]
-        tokens = self.model.patch_embed(x)
-        pos_embed = getattr(self.model, 'pos_embed', None)
-        if pos_embed is not None:
-            if pos_embed.shape[1] == tokens.shape[1]:
-                tokens = tokens + pos_embed
-            elif pos_embed.shape[1] >= tokens.shape[1]:
-                tokens = tokens + pos_embed[:, -tokens.shape[1]:, :]
-        reg = getattr(self.model, 'register_tokens', None)
-        if reg is not None:
-            reg = reg.expand(B, -1, -1)
-            tokens = torch.cat([reg, tokens], dim=1)
-        cls = getattr(self.model, 'cls_token', None)
-        if cls is not None:
-            cls = cls.expand(B, -1, -1)
-            tokens = torch.cat([cls, tokens], dim=1)
+        with self._grad_context():
+            tokens = self.model.patch_embed(x)
+            pos_embed = getattr(self.model, 'pos_embed', None)
+            if pos_embed is not None:
+                if pos_embed.shape[1] == tokens.shape[1]:
+                    tokens = tokens + pos_embed
+                elif pos_embed.shape[1] >= tokens.shape[1]:
+                    tokens = tokens + pos_embed[:, -tokens.shape[1]:, :]
+            reg = getattr(self.model, 'register_tokens', None)
+            if reg is not None:
+                reg = reg.expand(B, -1, -1)
+                tokens = torch.cat([reg, tokens], dim=1)
+            cls = getattr(self.model, 'cls_token', None)
+            if cls is not None:
+                cls = cls.expand(B, -1, -1)
+                tokens = torch.cat([cls, tokens], dim=1)
         grid = (self.input_size // self.patch_size, self.input_size // self.patch_size)
         return tokens, grid
 
@@ -367,8 +404,10 @@ class DINOv3FrozenBackbone(nn.Module):
     def _prepare_tokens_hf(self, x: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
         """HuggingFace DINOv3 token准备：返回 [B, prefix+N, C] tokens."""
         x_resized = self._resize_input(x)
-        with torch.no_grad():
-            tokens = self.model.embeddings(x_resized.to(dtype=self.model.embeddings.patch_embeddings.weight.dtype))
+        with self._grad_context():
+            tokens = self.model.embeddings(
+                x_resized.to(dtype=self.model.embeddings.patch_embeddings.weight.dtype)
+            )
         grid = (x_resized.shape[-2] // self.patch_size, x_resized.shape[-1] // self.patch_size)
         return tokens, grid
 
@@ -376,7 +415,10 @@ class DINOv3FrozenBackbone(nn.Module):
         """返回与prepare_tokens匹配的RoPE张量。"""
         if getattr(self, '_backend', None) == 'hf':
             x_resized = self._resize_input(x)
-            cos, sin = self.model.rope_embeddings(x_resized.to(dtype=self.model.embeddings.patch_embeddings.weight.dtype))
+            with self._grad_context():
+                cos, sin = self.model.rope_embeddings(
+                    x_resized.to(dtype=self.model.embeddings.patch_embeddings.weight.dtype)
+                )
             return cos, sin
         rope_fn = getattr(self.model, 'rope_embed', None)
         if rope_fn is not None:
@@ -406,7 +448,8 @@ class DINOv3FrozenBackbone(nn.Module):
         """
         self._ensure_hub_backend()
         tokens, hw = self._prepare_tokens_with_prefix(x)
-        tokens = tokens.detach()  # [B, prefix+L, C]
+        if not self.gradient_enabled:
+            tokens = tokens.detach()
         B, total_tokens, embed_dim = tokens.shape
         queries = query_embed.unsqueeze(0).expand(B, -1, -1) * float(mask_strength)
 
@@ -449,14 +492,14 @@ class DINOv3FrozenBackbone(nn.Module):
             x = F.interpolate(x, size=(self.input_size, self.input_size), mode='bilinear', align_corners=False)
         indices = layer_indices if layer_indices is not None else self.extract_layers
 
-        with torch.no_grad():
+        with self._grad_context():
             features: List[torch.Tensor] = []
 
             if getattr(self, '_backend', None) == 'hf':
                 outputs = self.model(pixel_values=x, output_hidden_states=True)
                 hidden_states = outputs.hidden_states
                 for idx in indices:
-                    hs = hidden_states[idx + 1]  # [B, N, C]
+                    hs = hidden_states[idx + 1]
                     N = hs.size(1)
                     expected_patches = (self.input_size // 16) * (self.input_size // 16)
                     reg_tokens = max(N - 1 - expected_patches, 0)
@@ -468,7 +511,6 @@ class DINOv3FrozenBackbone(nn.Module):
                     features.append(feature_map)
                 return features
 
-            # hub 分支
             x_tokens = self.model.patch_embed(x)
             if hasattr(self.model, 'pos_embed'):
                 x_tokens = x_tokens + self.model.pos_embed
@@ -506,15 +548,20 @@ class DINOv3FrozenBackbone(nn.Module):
         """获取模型信息"""
         total_params = sum(p.numel() for p in self.model.parameters())
         
+        trainable_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+        strategy = 'Pure Linear Probing'
+        if self.gradient_enabled:
+            strategy = f'Fine-tune last {self.trainable_block_count} blocks'
+
         return {
-            'model_name': f'{self.model_name}_frozen',
-            'architecture': 'DINOv3-ViTB16 (Frozen for Linear Probing)',
+            'model_name': self.model_name,
+            'architecture': 'DINOv3-ViTB16',
             'total_parameters': total_params,
-            'trainable_parameters': 0,  # 全部冻结
+            'trainable_parameters': trainable_params,
             'input_size': self.input_size,
             'feature_dimensions': 768,
             'extract_layers': self.extract_layers,
-            'training_strategy': 'Pure Linear Probing'
+            'training_strategy': strategy
         }
 
     def get_transformer_blocks(self) -> List[nn.Module]:

@@ -24,6 +24,7 @@ class InstanceSegModel(nn.Module):
 
         # Fix: Load configuration if path provided using existing secure loader
         head_cfg: Dict = {}
+        backbone_cfg: Dict = {}
         if config_path is not None:
             try:
                 config = load_config_securely(config_path)
@@ -31,8 +32,10 @@ class InstanceSegModel(nn.Module):
                 # Override parameters with config values including enhanced features
                 model_config = config.get('model', {})
                 head_config = model_config.get('head', {})
+                backbone_config = model_config.get('backbone', {})
 
                 head_cfg = head_config if isinstance(head_config, dict) else {}
+                backbone_cfg = backbone_config if isinstance(backbone_config, dict) else {}
 
                 num_classes = model_config.get('num_classes', num_classes)
                 num_queries = model_config.get('num_queries', num_queries)
@@ -43,18 +46,31 @@ class InstanceSegModel(nn.Module):
                 print(f"  - Classes: {num_classes}, Queries: {num_queries}")
                 print(f"  - d_model: {head_d_model} (Mask2Former compatible)")
                 print(f"  - Injection layers: {head_num_layers}")
+                if backbone_cfg:
+                    ft_blocks = backbone_cfg.get('finetune_last_n_blocks', 0)
+                    print(
+                        f"  - Backbone fine-tune blocks: {ft_blocks}"
+                    )
             except Exception as e:
                 print(f"⚠ Warning: Failed to load config from {config_path}: {e}")
                 print("  Using default parameters instead.")
+                backbone_cfg = {}
 
         # backbone (frozen by default)
-        self.backbone = DINOv3FrozenBackbone(
-            model_name="dinov3_vitb16",
-            pretrained=True,
-            input_size=640,
-            cache_features=True,
-            extract_layers=[2,5,8,11]
-        )
+        backbone_kwargs = {
+            'model_name': backbone_cfg.get('model_name', 'dinov3_vitb16'),
+            'pretrained': backbone_cfg.get('pretrained', True),
+            'input_size': backbone_cfg.get('input_size', 640),
+            'cache_features': backbone_cfg.get('cache_features', True),
+            'extract_layers': backbone_cfg.get('extract_layers', [2, 5, 8, 11]),
+            'finetune_last_n_blocks': backbone_cfg.get('finetune_last_n_blocks', 0),
+            'finetune_norm': backbone_cfg.get('finetune_norm', True),
+            'finetune_patch_embed': backbone_cfg.get('finetune_patch_embed', False),
+        }
+        if not isinstance(backbone_kwargs['extract_layers'], list):
+            backbone_kwargs['extract_layers'] = list(backbone_kwargs['extract_layers'])
+
+        self.backbone = DINOv3FrozenBackbone(**backbone_kwargs)
         
         # EoMT默认使用多层特征，mask2former使用FPN
         self.use_multilayer_direct = (head_type == 'eomt')
