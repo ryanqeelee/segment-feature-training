@@ -408,8 +408,8 @@ class InstanceTrainer:
             current_map = float(val_metrics.get('mAP') or 0.0)
 
             if current_map < 0.01:
-                new_obj = max(0.005, current_obj - 0.01)
-                new_mask = max(0.01, current_mask - 0.02)
+                new_obj = max(0.0, current_obj - 0.01)
+                new_mask = max(0.0, current_mask - 0.02)
                 if new_obj < current_obj or new_mask < current_mask:
                     self.objectness_threshold = new_obj
                     self.mask_binary_threshold = new_mask
@@ -417,9 +417,9 @@ class InstanceTrainer:
                         f"AutoAdjust: mAP={current_map:.3f}, relaxed thresholds -> objectness={new_obj:.3f}, mask={new_mask:.3f}"
                     )
             else:
-                if avg_kept < self.auto_min_kept and current_obj > 0.005:
-                    new_obj = max(0.005, current_obj - 0.005)
-                    new_mask = max(0.01, current_mask - 0.005)
+                if avg_kept < self.auto_min_kept and current_obj > 0.0:
+                    new_obj = max(0.0, current_obj - 0.005)
+                    new_mask = max(0.0, current_mask - 0.005)
                     self.objectness_threshold = new_obj
                     self.mask_binary_threshold = new_mask
                     logger.info(
@@ -516,9 +516,9 @@ class InstanceTrainer:
                 ml = torch.nn.functional.interpolate(ml.unsqueeze(0), size=(img_h, img_w), mode='bilinear', align_corners=False).squeeze(0)
             sigm = torch.sigmoid(ml)  # [Q,H,W]
             # 🔧 专家建议：使用配置文件中的推理阈值，便于调优
-            score_thresh = max(0.005, float(getattr(self, 'objectness_threshold', 0.02)))
+            score_thresh = max(0.0, float(getattr(self, 'objectness_threshold', 0.02)))
             top_k = getattr(self, 'top_k_queries', min(100, Q))         # 从配置加载或默认100
-            mask_bin_thresh = max(0.01, float(getattr(self, 'mask_binary_threshold', 0.08)))
+            mask_bin_thresh = max(0.0, float(getattr(self, 'mask_binary_threshold', 0.08)))
             min_area_ratio = getattr(self, 'min_area_ratio', 0.0005)     # 从配置加载或默认0.0005
 
             # Rank queries by classification confidence
