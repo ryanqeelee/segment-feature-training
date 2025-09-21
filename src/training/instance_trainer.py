@@ -509,11 +509,6 @@ class InstanceTrainer:
             # 🚀 验证加速：限制mask尺寸，避免大图上采样开销
             if 'orig_size' in batch and isinstance(batch['orig_size'], list) and len(batch['orig_size']) > b:
                 img_h, img_w = batch['orig_size'][b]
-                # 限制最大尺寸，避免过大的mask计算
-                max_size = 1024  # 限制最大边长
-                if max(img_h, img_w) > max_size:
-                    scale = max_size / max(img_h, img_w)
-                    img_h, img_w = int(img_h * scale), int(img_w * scale)
             else:
                 img_h, img_w = batch['image'].shape[-2:]
             ml = mask_logits[b]
