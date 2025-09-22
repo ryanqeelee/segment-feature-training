@@ -47,10 +47,10 @@ training:
   lr_scheduler: "cosine_with_warmup"
 
   validation:
-    max_batches: null
+    max_batches: 50
 
   retrieval_monitor:
-    enabled: true
+    enabled: false
     fuse: concat
 
   auto_adjust:
@@ -82,7 +82,7 @@ training:
 
   inference:
     objectness_threshold: 0.02
-    top_k_queries: 80
+    top_k_queries: 40
     mask_binary_threshold: 0.08
     min_area_ratio: 0.0005
 

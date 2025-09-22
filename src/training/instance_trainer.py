@@ -875,4 +875,6 @@ class InstanceTrainer:
         )
         if retrieval_metrics:
             metrics.update(retrieval_metrics)
+        del all_results
+        torch.cuda.empty_cache()
         return metrics
