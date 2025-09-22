@@ -268,6 +268,7 @@ class EoMTHead(nn.Module):
         use_masked_attention: bool = True,
         injection_start_block: int = 8,
         feature_norm: bool = False,
+        attn_mask_threshold: float = 0.25,
     ) -> None:
         super().__init__()
 
@@ -281,6 +282,8 @@ class EoMTHead(nn.Module):
         self.injection_start_block = injection_start_block
         self.use_masked_attention = use_masked_attention
         self.feature_norm = feature_norm
+        self.attn_mask_threshold = float(attn_mask_threshold)
+        self.attn_mask_value = -1e4
 
         self.embed_dim = backbone.embed_dim
         self.num_prefix_tokens = backbone.num_prefix_tokens
@@ -329,6 +332,8 @@ class EoMTHead(nn.Module):
     def _norm_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
         norm = getattr(self.backbone.model, "norm", None)
         if norm is None:
+            norm = getattr(self.backbone.model, "layernorm", None)
+        if norm is None:
             return tokens
         return norm(tokens)
 
@@ -373,7 +378,7 @@ class EoMTHead(nn.Module):
         B, Q, H, W = mask_logits.shape
         device = mask_logits.device
         dtype = mask_logits.dtype
-        attn_mask = torch.ones(
+        attn_bias = torch.zeros(
             B,
             total_tokens,
             total_tokens,
@@ -381,21 +386,28 @@ class EoMTHead(nn.Module):
             device=device,
         )
         patch_slice = slice(self.num_queries + self.num_prefix_tokens, total_tokens)
-        mask_probs = mask_logits.sigmoid()
-        if (H, W) != grid_hw:
-            mask_probs = F.adaptive_avg_pool2d(mask_probs, grid_hw)
-        patch_scores = mask_probs.flatten(2)  # [B, Q, HW]
-        attn_mask[:, : self.num_queries, patch_slice] = patch_scores
 
-        if mask_strength < 1.0:
-            keep = (torch.rand(B, Q, device=device, dtype=dtype) <= mask_strength).float()
-            attn_mask[:, : self.num_queries, patch_slice] = attn_mask[:, : self.num_queries, patch_slice] * keep.unsqueeze(-1)
-            # 保底：若该query被全部丢弃，则恢复为允许关注全部patch
-            empty_rows = (attn_mask[:, : self.num_queries, patch_slice].sum(-1) <= _EPSILON)
+        with torch.no_grad():
+            mask_probs = mask_logits.sigmoid()
+            if (H, W) != grid_hw:
+                mask_probs = F.interpolate(mask_probs, size=grid_hw, mode="bilinear", align_corners=False)
+            mask_probs = mask_probs.flatten(2)  # [B, Q, HW]
+
+            allowed = mask_probs > self.attn_mask_threshold
+
+            if mask_strength < 1.0:
+                keep = (torch.rand(B, Q, device=device) <= mask_strength).unsqueeze(-1)
+                allowed = allowed & keep
+
+            empty_rows = allowed.sum(-1, keepdim=True) == 0
             if empty_rows.any():
-                attn_mask[:, : self.num_queries, patch_slice][empty_rows] = 1.0
+                allowed = allowed | empty_rows
 
-        return attn_mask
+            bias = torch.zeros_like(mask_probs, dtype=dtype, device=device)
+            bias = bias.masked_fill(~allowed, self.attn_mask_value)
+            attn_bias[:, : self.num_queries, patch_slice] = bias
+
+        return attn_bias
 
     def _run_block(
         self,

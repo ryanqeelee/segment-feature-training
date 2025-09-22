@@ -110,7 +110,8 @@ class InstanceSegModel(nn.Module):
                 patch_size=head_cfg.get('patch_size', 16),
                 use_masked_attention=head_cfg.get('use_masked_attention', True),
                 injection_start_block=head_cfg.get('injection_start_block', 8),
-                feature_norm=head_cfg.get('feature_norm', False)
+                feature_norm=head_cfg.get('feature_norm', False),
+                attn_mask_threshold=head_cfg.get('attn_mask_threshold', 0.25),
             )
         else:
             raise ValueError(f"Unknown head_type: {head_type}")
