@@ -2,7 +2,6 @@
 """Visualize DINOv3+EoMT predictions against ground-truth masks."""
 
 import argparse
-import json
 import random
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
@@ -14,6 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
+from collections import defaultdict
 
 import sys
 
@@ -45,6 +45,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-area-ratio", type=float, default=None, help="Override minimum mask area ratio")
     parser.add_argument("--alt-config", type=str, default=None, help="Optional secondary config (e.g. mask2former)")
     parser.add_argument("--alt-checkpoint", type=str, default=None, help="Optional secondary checkpoint path")
+    parser.add_argument("--compute-iou", action="store_true", help="Compute IoU statistics for predicted masks")
+    parser.add_argument("--iou-thresholds", type=float, nargs='*', default=[0.1, 0.3, 0.5], help="IoU thresholds for statistics")
+    parser.add_argument("--save-masks", action="store_true", help="Save predicted and GT masks as separate files")
+    parser.add_argument("--output-dir", type=str, default=str(project_root / "outputs/eomt_vis"), help="Directory to save visualizations")
+    parser.add_argument("--show", action="store_true", help="Display plots instead of saving")
     return parser.parse_args()
 
 
@@ -91,14 +96,25 @@ def build_model(config: Optional[Dict[str, any]], config_path: str, checkpoint_p
     if head_type == "mask2former" and class_weight is not None:
         include_background = class_weight.shape[0] == num_classes + 1
 
-    model = InstanceSegModel(
-        head_type=head_type,
-        num_classes=num_classes,
-        num_queries=num_queries,
-        head_d_model=head_d_model,
-        head_num_layers=head_num_layers,
-        config_path=None,
-    )
+    if config_path and Path(config_path).exists():
+        try:
+            model = InstanceSegModel.from_config(config_path)
+        except Exception:
+            model = InstanceSegModel(
+                head_type=head_type,
+                num_classes=num_classes,
+                num_queries=num_queries,
+                head_d_model=head_d_model,
+                head_num_layers=head_num_layers,
+            )
+    else:
+        model = InstanceSegModel(
+            head_type=head_type,
+            num_classes=num_classes,
+            num_queries=num_queries,
+            head_d_model=head_d_model,
+            head_num_layers=head_num_layers,
+        )
 
     if head_type == "mask2former":
         model.head.include_background = include_background
@@ -130,6 +146,7 @@ def build_model(config: Optional[Dict[str, any]], config_path: str, checkpoint_p
             use_masked_attention=head_cfg.get("use_masked_attention", True),
             injection_start_block=head_cfg.get("injection_start_block", 8),
             feature_norm=head_cfg.get("feature_norm", False),
+            attn_mask_threshold=head_cfg.get("attn_mask_threshold", 0.25),
         )
         model.use_multilayer_direct = True
 
@@ -273,9 +290,49 @@ def overlay_masks(base_img: np.ndarray, masks: List[np.ndarray]) -> np.ndarray:
     return overlay
 
 
+def compute_iou_stats(
+    pred_masks: List[np.ndarray],
+    gt_masks: np.ndarray,
+    thresholds: List[float],
+) -> Dict[str, any]:
+    if len(pred_masks) == 0 or gt_masks.shape[0] == 0:
+        return {
+            "pred_mean_iou": 0.0,
+            "pred_max_iou": 0.0,
+            "gt_mean_iou": 0.0,
+            "threshold_hits": {float(t): 0 for t in thresholds},
+        }
+
+    pred_stack = np.stack([m.astype(bool) for m in pred_masks], axis=0)
+    gt_stack = gt_masks.astype(bool)
+    pred_count, gt_count = pred_stack.shape[0], gt_stack.shape[0]
+
+    iou_matrix = np.zeros((pred_count, gt_count), dtype=np.float32)
+    for i in range(pred_count):
+        p = pred_stack[i]
+        for j in range(gt_count):
+            g = gt_stack[j]
+            inter = np.logical_and(p, g).sum()
+            union = np.logical_or(p, g).sum()
+            iou_matrix[i, j] = float(inter) / union if union > 0 else 0.0
+
+    best_pred = iou_matrix.max(axis=1)
+    best_gt = iou_matrix.max(axis=0)
+
+    threshold_hits = {float(t): int((best_pred >= t).sum()) for t in thresholds}
+
+    return {
+        "pred_mean_iou": float(best_pred.mean()) if best_pred.size else 0.0,
+        "pred_max_iou": float(best_pred.max()) if best_pred.size else 0.0,
+        "gt_mean_iou": float(best_gt.mean()) if best_gt.size else 0.0,
+        "threshold_hits": threshold_hits,
+    }
+
+
 def visualize_samples(
     samples: List[Dict[str, any]],
     output_path: Path,
+    show: bool = False,
 ) -> None:
     has_alt = any(sample.get("alt_overlay") is not None for sample in samples)
     cols = 4 if has_alt else 3
@@ -309,8 +366,11 @@ def visualize_samples(
 
     plt.tight_layout()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    plt.savefig(output_path, dpi=120)
-    print(f"Saved visualization to {output_path}")
+    if show:
+        plt.show()
+    else:
+        plt.savefig(output_path, dpi=120)
+        print(f"Saved visualization to {output_path}")
 
 
 def main():
@@ -366,7 +426,13 @@ def main():
 
     indices = random.sample(range(len(dataset)), k=min(args.num_samples, len(dataset)))
 
+    output_dir = Path(args.output_dir)
     results = []
+    aggregate_hits = defaultdict(int)
+    aggregate_counts = defaultdict(int)
+    pred_mean_ious = []
+    gt_mean_ious = []
+
     for idx in indices:
         sample = dataset[idx]
         image_tensor = sample["image"]  # normalized tensor
@@ -379,6 +445,28 @@ def main():
         preds = infer_single(model, image_tensor, device, infer_cfg, catid_map)
         pred_masks = [p["mask"] for p in preds]
         pred_overlay = overlay_masks(base_img, pred_masks)
+
+        iou_stats = None
+        if args.compute_iou:
+            iou_stats = compute_iou_stats(pred_masks, gt_masks, args.iou_thresholds)
+            if pred_masks:
+                pred_mean_ious.append(iou_stats["pred_mean_iou"])
+            if gt_masks.shape[0] > 0:
+                gt_mean_ious.append(iou_stats["gt_mean_iou"])
+            for thr, hit in iou_stats["threshold_hits"].items():
+                aggregate_hits[thr] += hit
+                aggregate_counts[thr] += len(pred_masks)
+
+        if args.save_masks:
+            sample_dir = output_dir / f"image_{sample['image_id']}"
+            sample_dir.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(sample_dir / "image.png"), cv2.cvtColor(base_img, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(sample_dir / "gt_overlay.png"), cv2.cvtColor(gt_overlay, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(sample_dir / "pred_overlay.png"), cv2.cvtColor(pred_overlay, cv2.COLOR_RGB2BGR))
+            for j, gm in enumerate(gt_masks):
+                cv2.imwrite(str(sample_dir / f"gt_mask_{j}.png"), gm.astype(np.uint8) * 255)
+            for j, pm in enumerate(pred_masks):
+                cv2.imwrite(str(sample_dir / f"pred_mask_{j}.png"), pm.astype(np.uint8) * 255)
 
         alt_overlay = None
         alt_count = 0
@@ -398,10 +486,23 @@ def main():
                 "pred_count": len(preds),
                 "alt_overlay": alt_overlay,
                 "alt_count": alt_count,
+                "iou_stats": iou_stats,
             }
         )
 
-    visualize_samples(results, Path(args.output))
+    visualize_samples(results, Path(args.output), show=args.show)
+
+    if args.compute_iou and len(aggregate_counts) > 0:
+        print("\nIoU statistics:")
+        if pred_mean_ious:
+            print(f"  Mean IoU per prediction: {np.mean(pred_mean_ious):.4f}")
+        if gt_mean_ious:
+            print(f"  Mean IoU per GT:        {np.mean(gt_mean_ious):.4f}")
+        for thr in args.iou_thresholds:
+            hits = aggregate_hits[thr]
+            count = aggregate_counts[thr]
+            rate = hits / max(count, 1)
+            print(f"  IoU ≥ {thr:.2f}: {hits}/{count} ({rate:.2%})")
 
 
 if __name__ == "__main__":
