@@ -55,9 +55,9 @@ training:
 
   auto_adjust:
     enabled: true
-    target_mean_conf: 0.2
-    ce_weight_max: 3.5
-    mask_weight_min: 3.0
+    target_mean_conf: 0.15
+    ce_weight_max: 4.5
+    mask_weight_min: 2.0
     mask_weight_max: 6.0
     lr_decay: 0.8
     min_head_lr: 5e-5
