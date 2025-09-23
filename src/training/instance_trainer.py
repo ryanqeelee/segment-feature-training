@@ -113,14 +113,14 @@ class InstanceTrainer:
         self.model = model
         self.optimizer = optimizer
         self.device = device
-        self.scaler = scaler or GradScaler(enabled=True)
+        training_cfg: Dict[str, Any] = config.get('training', {}) if config else {}
+        self.use_mixed_precision = bool(training_cfg.get('use_mixed_precision', True)) and torch.cuda.is_available()
+        self.scaler = scaler or GradScaler(enabled=self.use_mixed_precision)
         self.scheduler = scheduler  # Fixed: Add scheduler support
         self.param_groups_by_name: Dict[str, List[Dict[str, Any]]] = {}
         for group in self.optimizer.param_groups:
             name = group.get('name', 'default')
             self.param_groups_by_name.setdefault(name, []).append(group)
-
-        training_cfg: Dict[str, Any] = config.get('training', {}) if config else {}
         self.base_lr = float(training_cfg.get('learning_rate', 1e-4))
 
         # 从配置文件读取损失权重
@@ -144,10 +144,10 @@ class InstanceTrainer:
 
         if 'inference' in training_cfg:
             inference_config = training_cfg['inference']
-            self.objectness_threshold = inference_config.get('objectness_threshold', 0.1)
+            self.objectness_threshold = float(inference_config.get('objectness_threshold', 0.1))
             self.top_k_queries = inference_config.get('top_k_queries', 100)
-            self.mask_binary_threshold = inference_config.get('mask_binary_threshold', 0.3)
-            self.min_area_ratio = inference_config.get('min_area_ratio', 0.0005)
+            self.mask_binary_threshold = float(inference_config.get('mask_binary_threshold', 0.3))
+            self.min_area_ratio = float(inference_config.get('min_area_ratio', 0.0005))
         else:
             # 默认推理参数
             self.objectness_threshold = 0.1
@@ -176,6 +176,10 @@ class InstanceTrainer:
         self.auto_enable_mask_anneal_conf = float(auto_adjust_cfg.get('enable_mask_anneal_conf', 0.25))
         self.auto_mask_anneal_span = int(auto_adjust_cfg.get('mask_anneal_span', 50))
         self.auto_mask_loss_patience = int(auto_adjust_cfg.get('mask_loss_patience', 4))
+        self.min_objectness_threshold = float(auto_adjust_cfg.get('min_objectness_threshold', 0.0))
+        self.min_mask_threshold = float(auto_adjust_cfg.get('min_mask_threshold', 0.0))
+        self.objectness_threshold = max(self.min_objectness_threshold, float(self.objectness_threshold))
+        self.mask_binary_threshold = max(self.min_mask_threshold, float(self.mask_binary_threshold))
 
         self.auto_state: Dict[str, Any] = {
             'mask_loss_history': deque(maxlen=max(3, self.auto_mask_loss_patience + 1)),
@@ -253,7 +257,7 @@ class InstanceTrainer:
 
             self.optimizer.zero_grad(set_to_none=True)
 
-            with autocast(enabled=True):
+            with autocast(enabled=self.use_mixed_precision):
                 outputs = self.model(images)
 
                 if self.use_eomt_loss:
@@ -289,9 +293,14 @@ class InstanceTrainer:
             # Unscale immediately after backward
             self.scaler.unscale_(self.optimizer)
 
+            grad_norm = None
             # Gradient clipping if configured
             if self.max_grad_norm is not None and self.max_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=float(self.max_grad_norm))
+                grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), max_norm=float(self.max_grad_norm)
+                )
+                if torch.isfinite(grad_norm_tensor):
+                    grad_norm = float(grad_norm_tensor)
 
             self.scaler.step(self.optimizer)
             self.scaler.update()
@@ -303,6 +312,11 @@ class InstanceTrainer:
             step_loss = float(loss.detach().item())
             total_loss += step_loss
             steps += 1
+
+            if grad_norm is not None and steps % 50 == 0:
+                logging.getLogger('training').info(
+                    "Grad norm (clipped) ≈ %.3f at step %d", grad_norm, steps
+                )
 
             # Enhanced per-step loss display - Fix: Clear intermediate tensors for memory
             postfix = {'loss': f"{step_loss:.4f}"}
@@ -408,8 +422,8 @@ class InstanceTrainer:
             current_map = float(val_metrics.get('mAP') or 0.0)
 
             if current_map < 0.01:
-                new_obj = max(0.0, current_obj - 0.01)
-                new_mask = max(0.0, current_mask - 0.02)
+                new_obj = max(self.min_objectness_threshold, current_obj - 0.01)
+                new_mask = max(self.min_mask_threshold, current_mask - 0.02)
                 if new_obj < current_obj or new_mask < current_mask:
                     self.objectness_threshold = new_obj
                     self.mask_binary_threshold = new_mask
@@ -417,17 +431,17 @@ class InstanceTrainer:
                         f"AutoAdjust: mAP={current_map:.3f}, relaxed thresholds -> objectness={new_obj:.3f}, mask={new_mask:.3f}"
                     )
             else:
-                if avg_kept < self.auto_min_kept and current_obj > 0.0:
-                    new_obj = max(0.0, current_obj - 0.005)
-                    new_mask = max(0.0, current_mask - 0.005)
+                if avg_kept < self.auto_min_kept and current_obj > self.min_objectness_threshold:
+                    new_obj = max(self.min_objectness_threshold, current_obj - 0.005)
+                    new_mask = max(self.min_mask_threshold, current_mask - 0.005)
                     self.objectness_threshold = new_obj
                     self.mask_binary_threshold = new_mask
                     logger.info(
                         f"AutoAdjust: relaxed thresholds -> objectness={new_obj:.3f}, mask={new_mask:.3f}"
                     )
                 elif avg_kept > self.auto_max_kept and current_obj < 0.2:
-                    new_obj = min(0.2, current_obj + 0.005)
-                    new_mask = min(0.3, current_mask + 0.005)
+                    new_obj = min(0.2, max(self.min_objectness_threshold, current_obj + 0.005))
+                    new_mask = min(0.3, max(self.min_mask_threshold, current_mask + 0.005))
                     self.objectness_threshold = new_obj
                     self.mask_binary_threshold = new_mask
                     logger.info(
@@ -516,9 +530,9 @@ class InstanceTrainer:
                 ml = torch.nn.functional.interpolate(ml.unsqueeze(0), size=(img_h, img_w), mode='bilinear', align_corners=False).squeeze(0)
             sigm = torch.sigmoid(ml)  # [Q,H,W]
             # 🔧 专家建议：使用配置文件中的推理阈值，便于调优
-            score_thresh = max(0.0, float(getattr(self, 'objectness_threshold', 0.02)))
+            score_thresh = max(self.min_objectness_threshold, float(getattr(self, 'objectness_threshold', 0.02)))
             top_k = getattr(self, 'top_k_queries', min(100, Q))         # 从配置加载或默认100
-            mask_bin_thresh = max(0.0, float(getattr(self, 'mask_binary_threshold', 0.08)))
+            mask_bin_thresh = max(self.min_mask_threshold, float(getattr(self, 'mask_binary_threshold', 0.08)))
             min_area_ratio = getattr(self, 'min_area_ratio', 0.0005)     # 从配置加载或默认0.0005
 
             # Rank queries by classification confidence

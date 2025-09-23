@@ -34,16 +34,16 @@ dataset:
 
 training:
   epochs: 300
-  learning_rate: 0.0001
+  learning_rate: 0.00008
   weight_decay: 0.01
   steps_per_epoch: 513
   eval_every_epochs: 15
   save_every_epochs: 1
   keep_last_n_checkpoints: 30
-  use_mixed_precision: true
+  use_mixed_precision: false
   gradient_clipping: 1.0
 
-  warmup_steps: 3000
+  warmup_steps: 6000
   lr_scheduler: "cosine_with_warmup"
 
   validation:
@@ -61,17 +61,19 @@ training:
     mask_weight_max: 5.5
     lr_decay: 0.75
     min_head_lr: 5e-5
-    min_kept_queries: 3.0
+    min_kept_queries: 5.0
     max_kept_queries: 8.0
     enable_mask_annealing: true
     enable_mask_anneal_conf: 0.25
     mask_anneal_span: 50
-    mask_loss_patience: 4
+    mask_loss_patience: 3
+    min_objectness_threshold: 0.02
+    min_mask_threshold: 0.06
 
   loss_weights:
-    loss_ce: 2.0
-    loss_mask: 4.0
-    loss_dice: 4.0
+    loss_ce: 3.0
+    loss_mask: 3.0
+    loss_dice: 3.0
 
   mask_annealing:
     enabled: true
