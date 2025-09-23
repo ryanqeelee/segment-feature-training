@@ -146,6 +146,7 @@ class YOLO11SegCore(nn.Module):
             hidden_dim=fusion_channels,
             embedding_dim=embedding_dim,
         )
+        self.retrieval_head = nn.Linear(embedding_dim, num_classes)
 
     def _build_queries(self, feature_map: torch.Tensor) -> torch.Tensor:
         b, c, h, w = feature_map.shape
@@ -166,10 +167,12 @@ class YOLO11SegCore(nn.Module):
         proto = self.prototype_net(p3)
         mask_logits = torch.einsum("bqc,bcHW->bqHW", mask_coeff, proto)
 
-        retrieval = self.feature_projector(p3, mask_logits)
+        retrieval, retrieval_raw = self.feature_projector(p3, mask_logits)
+        retrieval_logits = self.retrieval_head(retrieval_raw)
 
         return {
             "class_logits": class_logits,
             "mask_logits": mask_logits,
             "query_features": retrieval,
+            "retrieval_logits": retrieval_logits,
         }

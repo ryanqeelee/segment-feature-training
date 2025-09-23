@@ -25,6 +25,8 @@ import math
 
 
 class InstanceLoss(nn.Module):
+    expects_full_outputs = False
+
     def __init__(self, cls_weight: float = 1.0, dice_weight: float = 1.0, bce_weight: float = 1.0):
         super().__init__()
         self.cls_loss = nn.CrossEntropyLoss()
@@ -204,6 +206,8 @@ class InstanceTrainer:
         self.retrieval_fuse_mode = str(retrieval_cfg.get('fuse', 'concat'))
 
         # 根据模型类型选择损失函数
+        self.loss_requires_full_outputs: bool = False
+
         if (hasattr(model, 'head_type') and model.head_type == 'eomt') or hasattr(model, 'use_eomt_wrapper'):
             layer_weights = None
             if 'loss_weights' in training_cfg:
@@ -217,8 +221,21 @@ class InstanceTrainer:
             if layer_weights:
                 print(f"✓ Layer权重: {layer_weights}")
         else:
-            # 使用传统损失函数
-            self.criterion = InstanceLoss()
+            if hasattr(model, 'get_loss_function'):
+                self.criterion = model.get_loss_function(loss_weights=loss_weights)
+                self.loss_requires_full_outputs = bool(
+                    getattr(self.criterion, 'expects_full_outputs', False)
+                )
+            else:
+                # 使用传统损失函数
+                self.criterion = InstanceLoss(
+                    cls_weight=float(loss_weights.get('loss_ce', 2.0)),
+                    dice_weight=float(loss_weights.get('loss_dice', 5.0)),
+                    bce_weight=float(loss_weights.get('loss_mask', 5.0)),
+                )
+                self.loss_requires_full_outputs = bool(
+                    getattr(self.criterion, 'expects_full_outputs', False)
+                )
             self.use_eomt_loss = False
 
         # Optional: set by external controller if available
@@ -279,7 +296,10 @@ class InstanceTrainer:
                     logging_loss_dice += float(loss_dict.get('loss_dice', 0.0))
                 else:
                     targets = {'masks': masks_list, 'labels': labels_list}
-                    loss = self.criterion(outputs['class_logits'], outputs['mask_logits'], targets)
+                    if self.loss_requires_full_outputs:
+                        loss = self.criterion(outputs, targets)
+                    else:
+                        loss = self.criterion(outputs['class_logits'], outputs['mask_logits'], targets)
                     logging_loss_ce += float(loss.detach().item())
 
             # NaN/Inf guard

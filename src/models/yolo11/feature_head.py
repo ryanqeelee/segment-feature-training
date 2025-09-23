@@ -3,6 +3,8 @@
 # 目标：将实例掩码加权特征映射到检索向量空间
 # RELEVANT FILES:src/models/yolo11/model.py,src/models/instance/yolo11_seg_model.py
 
+from typing import Tuple
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -20,8 +22,19 @@ class MaskedPoolingProjector(nn.Module):
             nn.Linear(hidden_dim, embedding_dim),
         )
 
-    def forward(self, feature_map: torch.Tensor, mask_logits: torch.Tensor) -> torch.Tensor:
-        """Pool features with soft masks then project."""
+    def forward(
+        self,
+        feature_map: torch.Tensor,
+        mask_logits: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Pool features with soft masks then project.
+
+        Returns
+        -------
+        Tuple[torch.Tensor, torch.Tensor]
+            - L2 归一化后的检索特征, 供下游召回使用。
+            - 未归一化的特征, 便于在线性分类头中学习监督。
+        """
 
         b, c, h, w = feature_map.shape
         _, q, mh, mw = mask_logits.shape
@@ -33,5 +46,6 @@ class MaskedPoolingProjector(nn.Module):
         feature_map = feature_map.view(b, c, -1)
         weights = masks / masks.sum(-1, keepdim=True).clamp_min(self.eps)
         pooled = torch.bmm(weights, feature_map.transpose(1, 2))  # [B, Q, C]
-        embeddings = self.projector(pooled)
-        return F.normalize(embeddings, p=2, dim=-1)
+        raw_embeddings = self.projector(pooled)
+        normalized = F.normalize(raw_embeddings, p=2, dim=-1)
+        return normalized, raw_embeddings

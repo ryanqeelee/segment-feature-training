@@ -44,9 +44,10 @@ training:
   # 从第1个epoch就开始端到端训练
 
   loss_weights:
-    loss_ce: 1.0
-    loss_mask: 8.0
-    loss_dice: 8.0
+    loss_ce: 1.5
+    loss_mask: 4.0
+    loss_dice: 4.0
+    loss_retrieval: 0.5
 
   inference:
     objectness_threshold: 0.05
