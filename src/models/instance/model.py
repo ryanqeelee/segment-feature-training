@@ -201,7 +201,11 @@ class InstanceSegModel(nn.Module):
             Configured InstanceSegModel instance
         """
         try:
-            from ...utils.security import load_config_securely
+            try:
+                from ...utils.security import load_config_securely  # type: ignore[attr-defined]
+            except ImportError:
+                from utils.security import load_config_securely
+
             config = load_config_securely(config_path)
 
             model_config = config.get('model', {})

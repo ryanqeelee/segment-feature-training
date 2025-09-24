@@ -59,21 +59,21 @@ training:
     ce_weight_max: 5.0
     mask_weight_min: 1.8
     mask_weight_max: 5.5
-    lr_decay: 0.75
-    min_head_lr: 5e-5
+    lr_decay: 0.8
+    min_head_lr: 4e-5
     min_kept_queries: 5.0
     max_kept_queries: 8.0
     enable_mask_annealing: true
     enable_mask_anneal_conf: 0.25
     mask_anneal_span: 50
-    mask_loss_patience: 3
+    mask_loss_patience: 5
     min_objectness_threshold: 0.02
     min_mask_threshold: 0.06
 
   loss_weights:
-    loss_ce: 3.0
-    loss_mask: 3.0
-    loss_dice: 3.0
+    loss_ce: 3.2
+    loss_mask: 3.2
+    loss_dice: 3.2
 
   mask_annealing:
     enabled: true
