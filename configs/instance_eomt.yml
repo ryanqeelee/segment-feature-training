@@ -55,16 +55,16 @@ training:
 
   auto_adjust:
     enabled: true
-    target_mean_conf: 0.12
+    target_mean_conf: 0.25
     ce_weight_max: 5.0
     mask_weight_min: 1.8
-    mask_weight_max: 5.5
+    mask_weight_max: 3.5
     lr_decay: 0.8
     min_head_lr: 4e-5
     min_kept_queries: 5.0
     max_kept_queries: 8.0
     enable_mask_annealing: true
-    enable_mask_anneal_conf: 0.25
+    enable_mask_anneal_conf: 0.3
     mask_anneal_span: 50
     mask_loss_patience: 5
     min_objectness_threshold: 0.02
@@ -83,9 +83,9 @@ training:
     final_threshold: 0.35
 
   inference:
-    objectness_threshold: 0.05
+    objectness_threshold: 0.03
     top_k_queries: 60
-    mask_binary_threshold: 0.12
+    mask_binary_threshold: 0.08
     min_area_ratio: 0.0005
 
 logging:

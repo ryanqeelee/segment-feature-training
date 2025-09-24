@@ -404,12 +404,20 @@ class InstanceTrainer:
         # Adjust classification weight if confidence too low
         if self.use_eomt_loss and mean_conf is not None and math.isfinite(mean_conf):
             current_ce = float(self.criterion.weight_dict.get('loss_ce', 2.0))
-            if mean_conf < self.auto_target_conf - 0.05 and current_ce < self.auto_ce_max:
+            ce_adjust_active = self.auto_adjust_cfg.get('enable_ce_adjust', True)
+            rebalancing_active = self.auto_adjust_cfg.get('enable_rebalance', True)
+            if ce_adjust_active and mean_conf < self.auto_target_conf - 0.05 and current_ce < self.auto_ce_max:
                 new_ce = min(self.auto_ce_max, current_ce + 0.2)
                 if new_ce > current_ce:
                     self.criterion.weight_dict['loss_ce'] = new_ce
                     logger.info(f"AutoAdjust: increased loss_ce weight to {new_ce:.2f} (mean_conf={mean_conf:.3f})")
-            elif mean_conf > self.auto_target_conf + 0.1 and mask_loss is not None and math.isfinite(mask_loss) and mask_loss > 1.0:
+            elif (
+                rebalancing_active
+                and mean_conf > self.auto_target_conf + 0.1
+                and mask_loss is not None
+                and math.isfinite(mask_loss)
+                and mask_loss > 1.0
+            ):
                 mask_w = float(self.criterion.weight_dict.get('loss_mask', 4.0))
                 dice_w = float(self.criterion.weight_dict.get('loss_dice', 4.0))
                 if mask_w < self.auto_mask_max:
@@ -420,20 +428,6 @@ class InstanceTrainer:
                     new_dice = min(self.auto_mask_max, dice_w + 0.2)
                     self.criterion.weight_dict['loss_dice'] = new_dice
                     logger.info(f"AutoAdjust: increased loss_dice weight to {new_dice:.2f}")
-            elif mean_conf >= max(self.auto_target_conf, 0.15) and current_ce > 3.0:
-                # 分类已经趋于稳定，重新平衡mask相关损失
-                new_ce = max(1.5, current_ce - 0.3)
-                if new_ce < current_ce:
-                    self.criterion.weight_dict['loss_ce'] = new_ce
-                    mask_w = float(self.criterion.weight_dict.get('loss_mask', 4.0))
-                    dice_w = float(self.criterion.weight_dict.get('loss_dice', 4.0))
-                    new_mask = min(self.auto_mask_max, mask_w + 0.5)
-                    new_dice = min(self.auto_mask_max, dice_w + 0.5)
-                    self.criterion.weight_dict['loss_mask'] = new_mask
-                    self.criterion.weight_dict['loss_dice'] = new_dice
-                    logger.info(
-                        f"AutoAdjust: rebalanced weights -> loss_ce={new_ce:.2f}, loss_mask={new_mask:.2f}, loss_dice={new_dice:.2f}"
-                    )
 
         # Adjust inference thresholds for next validation
         if avg_kept is not None and math.isfinite(avg_kept):
