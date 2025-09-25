@@ -7,16 +7,16 @@ model:
     input_size: 640
     extract_layers: [2, 5, 8, 11]
     cache_features: true
-    finetune_last_n_blocks: 0
+    finetune_last_n_blocks: 3
     finetune_norm: true
-    finetune_patch_embed: false
+    finetune_patch_embed: true
   head:
     d_model: 256
-    mask_feature_dim: 256
-    num_injection_layers: 2
+    mask_feature_dim: 192
+    num_injection_layers: 4
     patch_size: 16
     use_masked_attention: true
-    injection_start_block: 8
+    injection_start_block: 6
     feature_norm: false
     attn_mask_threshold: 0.25
 
@@ -57,7 +57,7 @@ training:
     enabled: true
     target_mean_conf: 0.25
     ce_weight_max: 5.0
-    mask_weight_min: 1.8
+    mask_weight_min: 2.5
     mask_weight_max: 3.5
     lr_decay: 0.8
     min_head_lr: 4e-5
@@ -68,24 +68,24 @@ training:
     mask_anneal_span: 50
     mask_loss_patience: 5
     min_objectness_threshold: 0.02
-    min_mask_threshold: 0.06
+    min_mask_threshold: 0.03
 
   loss_weights:
-    loss_ce: 3.2
-    loss_mask: 3.2
-    loss_dice: 3.2
+    loss_ce: 4.5
+    loss_mask: 3.0
+    loss_dice: 3.0
 
   mask_annealing:
     enabled: true
     start_epoch: 70
     end_epoch: 120
-    initial_threshold: 0.8
-    final_threshold: 0.35
+    initial_threshold: 0.85
+    final_threshold: 0.3
 
   inference:
-    objectness_threshold: 0.03
+    objectness_threshold: 0.05
     top_k_queries: 60
-    mask_binary_threshold: 0.08
+    mask_binary_threshold: 0.06
     min_area_ratio: 0.0005
 
 logging:

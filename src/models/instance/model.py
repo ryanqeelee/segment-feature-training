@@ -56,6 +56,10 @@ class InstanceSegModel(nn.Module):
                 print("  Using default parameters instead.")
                 backbone_cfg = {}
 
+        # 兼容旧配置中的实例化命名
+        if head_type == 'instance_eomt':
+            head_type = 'eomt'
+
         # backbone (frozen by default)
         backbone_kwargs = {
             'model_name': backbone_cfg.get('model_name', 'dinov3_vitb16'),

@@ -548,11 +548,24 @@ def run_training(args, config: Dict[str, Any]):
                             pass
 
             def _save_ckpt(epoch_num: int, metrics: Dict[str, float], is_best: bool = False):
+                scheduler_state = None
+                if getattr(trainer, 'scheduler', None) is not None:
+                    try:
+                        scheduler_state = trainer.scheduler.state_dict()
+                    except Exception:
+                        scheduler_state = None
+                scaler_state = None
+                if hasattr(trainer, 'scaler'):
+                    try:
+                        scaler_state = trainer.scaler.state_dict()
+                    except Exception:
+                        scaler_state = None
                 ckpt = {
                     'epoch': epoch_num,
                     'model_state_dict': model.state_dict(),
                     'optimizer_state_dict': trainer.optimizer.state_dict(),
-                    'scheduler_state_dict': None,
+                    'scheduler_state_dict': scheduler_state,
+                    'scaler_state_dict': scaler_state,
                     'metrics': metrics or {},
                     'config': config,
                 }
@@ -582,21 +595,32 @@ def run_training(args, config: Dict[str, Any]):
                             if 'optimizer_state_dict' in loaded and loaded['optimizer_state_dict']:
                                 try:
                                     trainer.optimizer.load_state_dict(loaded['optimizer_state_dict'])
-                                    # Reset learning rates according to current config
-                                    base_lr = training_config.get('learning_rate', 1e-4)
-                                    for group in trainer.optimizer.param_groups:
-                                        name = group.get('name')
-                                        if name == 'backbone':
-                                            group['lr'] = base_lr * 0.1
-                                            group['initial_lr'] = base_lr * 0.1
-                                        elif name == 'head':
-                                            group['lr'] = base_lr * 2.0
-                                            group['initial_lr'] = base_lr * 2.0
-                                        else:
-                                            group['lr'] = base_lr
-                                            group['initial_lr'] = base_lr
                                 except Exception as e:
                                     logger.warning(f"Failed to load optimizer state: {e}")
+                                else:
+                                    if getattr(trainer, 'scheduler', None) is not None and loaded.get('scheduler_state_dict'):
+                                        try:
+                                            trainer.scheduler.load_state_dict(loaded['scheduler_state_dict'])
+                                        except Exception as e:
+                                            logger.warning(f"Failed to load scheduler state: {e}")
+                                    else:
+                                        base_lr = training_config.get('learning_rate', 1e-4)
+                                        for group in trainer.optimizer.param_groups:
+                                            name = group.get('name')
+                                            if name == 'backbone':
+                                                group['lr'] = base_lr * 0.1
+                                                group['initial_lr'] = base_lr * 0.1
+                                            elif name == 'head':
+                                                group['lr'] = base_lr * 2.0
+                                                group['initial_lr'] = base_lr * 2.0
+                                            else:
+                                                group['lr'] = base_lr
+                                                group['initial_lr'] = base_lr
+                                    if hasattr(trainer, 'scaler') and loaded.get('scaler_state_dict'):
+                                        try:
+                                            trainer.scaler.load_state_dict(loaded['scaler_state_dict'])
+                                        except Exception as e:
+                                            logger.warning(f"Failed to load scaler state: {e}")
                             start_epoch = int(loaded.get('epoch', 0))
                             best_map = float(loaded.get('metrics', {}).get('mAP', best_map))
                             logger.info(f"Resumed from {ckpt_path} @ epoch {start_epoch}")
