@@ -65,10 +65,10 @@ training:
     max_kept_queries: 8.0
     enable_mask_annealing: true
     enable_mask_anneal_conf: 0.3
-    mask_anneal_span: 50
+    mask_anneal_span: 80
     mask_loss_patience: 5
-    min_objectness_threshold: 0.02
-    min_mask_threshold: 0.03
+    min_objectness_threshold: 0.05
+    min_mask_threshold: 0.05
 
   loss_weights:
     loss_ce: 4.5
@@ -77,15 +77,15 @@ training:
 
   mask_annealing:
     enabled: true
-    start_epoch: 70
-    end_epoch: 120
+    start_epoch: 90
+    end_epoch: 150
     initial_threshold: 0.85
     final_threshold: 0.3
 
   inference:
     objectness_threshold: 0.05
     top_k_queries: 60
-    mask_binary_threshold: 0.06
+    mask_binary_threshold: 0.05
     min_area_ratio: 0.0005
 
 logging:
