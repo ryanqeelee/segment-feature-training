@@ -9,7 +9,7 @@ model:
 
 dataset:
   dataset_path: ./dataset/mvtec-d2s
-  batch_size: 32
+  batch_size: 16
   num_workers: 24
   image_size: [640, 640]
   distributed: false
