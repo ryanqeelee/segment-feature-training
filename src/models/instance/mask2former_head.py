@@ -289,7 +289,13 @@ class HungarianMatcher(nn.Module):
                 self.cost_class * cost_class
                 + self.cost_mask * cost_mask
                 + self.cost_dice * cost_dice
-            ).cpu()
+            )
+            cost_matrix = torch.nan_to_num(
+                cost_matrix,
+                nan=1e6,
+                posinf=1e6,
+                neginf=-1e6,
+            ).detach().cpu().numpy()
 
             src_idx, tgt_idx = linear_sum_assignment(cost_matrix)
             indices.append(
