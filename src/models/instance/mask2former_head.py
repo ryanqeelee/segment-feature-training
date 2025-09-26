@@ -184,6 +184,13 @@ class Mask2FormerHead(nn.Module):
         )
         self.query_embed = nn.Embedding(num_queries, hidden_dim)
 
+        self.hidden_dim = hidden_dim
+        self.num_transformer_layers = num_transformer_layers
+        self.num_heads = num_heads
+        self.dim_feedforward = dim_feedforward
+        self.mask_threshold = mask_threshold
+        self.num_feature_levels = num_feature_levels
+
         self.transformer_decoder = MultiScaleMaskedTransformerDecoder(
             d_model=self.hidden_dim,
             nhead=self.num_heads,
@@ -191,14 +198,9 @@ class Mask2FormerHead(nn.Module):
             dim_feedforward=self.dim_feedforward,
             query_embed=self.query_embed,
             mask_embed=self.mask_embed,
-            num_feature_levels=num_feature_levels,
+            num_feature_levels=self.num_feature_levels,
             mask_threshold=self.mask_threshold,
         )
-        self.hidden_dim = hidden_dim
-        self.num_transformer_layers = num_transformer_layers
-        self.num_heads = num_heads
-        self.dim_feedforward = dim_feedforward
-        self.mask_threshold = mask_threshold
 
     def forward(self, pixel_decoder_outputs: Dict[str, List[torch.Tensor]]) -> Dict[str, torch.Tensor]:
         mask_features = pixel_decoder_outputs['mask_features']
