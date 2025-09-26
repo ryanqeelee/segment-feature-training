@@ -221,13 +221,22 @@ class InstanceTrainer:
             if layer_weights:
                 print(f"✓ Layer权重: {layer_weights}")
         else:
-            if hasattr(model, 'get_loss_function'):
+            if hasattr(model, 'head_type') and model.head_type == 'mask2former':
                 self.criterion = model.get_loss_function(loss_weights=loss_weights)
+                self.loss_requires_full_outputs = True
+            elif hasattr(model, 'get_loss_function'):
+                try:
+                    self.criterion = model.get_loss_function(loss_weights=loss_weights)
+                except NotImplementedError:
+                    self.criterion = InstanceLoss(
+                        cls_weight=float(loss_weights.get('loss_ce', 2.0)),
+                        dice_weight=float(loss_weights.get('loss_dice', 5.0)),
+                        bce_weight=float(loss_weights.get('loss_mask', 5.0)),
+                    )
                 self.loss_requires_full_outputs = bool(
                     getattr(self.criterion, 'expects_full_outputs', False)
                 )
             else:
-                # 使用传统损失函数
                 self.criterion = InstanceLoss(
                     cls_weight=float(loss_weights.get('loss_ce', 2.0)),
                     dice_weight=float(loss_weights.get('loss_dice', 5.0)),
@@ -295,12 +304,22 @@ class InstanceTrainer:
                     logging_loss_mask += float(loss_dict.get('loss_mask', 0.0))
                     logging_loss_dice += float(loss_dict.get('loss_dice', 0.0))
                 else:
-                    targets = {'masks': masks_list, 'labels': labels_list}
                     if self.loss_requires_full_outputs:
-                        loss = self.criterion(outputs, targets)
+                        targets_list = []
+                        for i in range(len(masks_list)):
+                            targets_list.append({
+                                'labels': labels_list[i].to(self.device),
+                                'masks': masks_list[i].to(self.device)
+                            })
+                        loss_dict = self.criterion(outputs, targets_list)
+                        loss = loss_dict['loss_total']
+                        logging_loss_ce += float(loss_dict.get('loss_ce', 0.0))
+                        logging_loss_mask += float(loss_dict.get('loss_mask', 0.0))
+                        logging_loss_dice += float(loss_dict.get('loss_dice', 0.0))
                     else:
+                        targets = {'masks': masks_list, 'labels': labels_list}
                         loss = self.criterion(outputs['class_logits'], outputs['mask_logits'], targets)
-                    logging_loss_ce += float(loss.detach().item())
+                        logging_loss_ce += float(loss.detach().item())
 
             # NaN/Inf guard
             if not torch.isfinite(loss):

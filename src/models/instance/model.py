@@ -5,8 +5,8 @@ from pathlib import Path
 
 from ..dinov3_frozen_backbone import DINOv3FrozenBackbone
 from ..fpn import create_fpn
-from .pixel_decoder import SimplePixelDecoder
-from .mask2former_head import Mask2FormerLiteHead
+from .pixel_decoder import Mask2FormerPixelDecoder, SimplePixelDecoder
+from .mask2former_head import Mask2FormerHead, Mask2FormerSetCriterion, HungarianMatcher
 from .eomt_head import EoMTHead
 from utils.security import load_config_securely
 
@@ -92,7 +92,12 @@ class InstanceSegModel(nn.Module):
                 fpn_channels=256,
                 num_levels=4
             )
-            self.pixel_decoder = SimplePixelDecoder(in_channels=256, out_channels=256)
+            self.pixel_decoder = Mask2FormerPixelDecoder(
+                in_channels_list=[256, 256, 256],
+                conv_dim=head_d_model,
+                mask_dim=head_d_model,
+                num_feature_levels=3,
+            )
         else:
             # EoMT路径：backbone多层特征 -> 多层head (无FPN)
             self.fpn = None
@@ -101,7 +106,14 @@ class InstanceSegModel(nn.Module):
         # Instance head
         if head_type == 'mask2former':
             include_background = head_cfg.get('include_background', True)
-            self.head = Mask2FormerLiteHead(num_classes=num_classes, num_queries=num_queries, d_model=head_d_model, num_layers=head_num_layers, in_channels=256, include_background=include_background)
+            self.head = Mask2FormerHead(
+                num_classes=num_classes,
+                num_queries=num_queries,
+                hidden_dim=head_d_model,
+                num_transformer_layers=head_num_layers,
+                include_background=include_background,
+            )
+            self.include_background = include_background
         elif head_type == 'eomt':
             mask_feat_dim = head_cfg.get('mask_feature_dim', max(64, head_d_model // 2))
             self.head = EoMTHead(
@@ -138,6 +150,32 @@ class InstanceSegModel(nn.Module):
             outputs = self.head(pixel_feats)
 
         return outputs
+
+    def get_loss_function(self, loss_weights: Optional[Dict[str, float]] = None):
+        if self.head_type != 'mask2former':
+            raise NotImplementedError('Loss function helper only available for Mask2Former head')
+
+        if loss_weights is None:
+            loss_weights = {'loss_ce': 2.0, 'loss_mask': 5.0, 'loss_dice': 5.0}
+        matcher = HungarianMatcher(
+            cost_class=float(loss_weights.get('loss_ce', 2.0)),
+            cost_mask=float(loss_weights.get('loss_mask', 5.0)),
+            cost_dice=float(loss_weights.get('loss_dice', 5.0)),
+        )
+        weight_dict = {
+            'loss_ce': float(loss_weights.get('loss_ce', 2.0)),
+            'loss_mask': float(loss_weights.get('loss_mask', 5.0)),
+            'loss_dice': float(loss_weights.get('loss_dice', 5.0)),
+        }
+        criterion = Mask2FormerSetCriterion(
+            num_classes=self.num_classes,
+            matcher=matcher,
+            weight_dict=weight_dict,
+            eos_coef=0.1,
+            include_background=getattr(self, 'include_background', True),
+            aux_loss=True,
+        )
+        return criterion
 
     def get_parameter_groups(self, base_lr: float = 1e-4) -> List[Dict]:
         backbone_params = list(self.backbone.parameters())
