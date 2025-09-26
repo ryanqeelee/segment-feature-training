@@ -42,10 +42,12 @@ class InstanceSegModel(nn.Module):
                 head_d_model = head_cfg.get('d_model', head_d_model)
                 head_num_layers = head_cfg.get('num_injection_layers', head_num_layers)
 
-                print(f"✓ Loaded EOMT configuration securely from: {config_path}")
+                configured_head = model_config.get('type', head_type)
+                print(f"✓ Loaded instance head configuration from: {config_path}")
+                print(f"  - Head type: {configured_head}")
                 print(f"  - Classes: {num_classes}, Queries: {num_queries}")
-                print(f"  - d_model: {head_d_model} (Mask2Former compatible)")
-                print(f"  - Injection layers: {head_num_layers}")
+                print(f"  - d_model: {head_d_model}")
+                print(f"  - Head layers: {head_num_layers}")
                 if backbone_cfg:
                     ft_blocks = backbone_cfg.get('finetune_last_n_blocks', 0)
                     print(
@@ -112,6 +114,7 @@ class InstanceSegModel(nn.Module):
                 hidden_dim=head_d_model,
                 num_transformer_layers=head_num_layers,
                 include_background=include_background,
+                num_feature_levels=3,
             )
             self.include_background = include_background
         elif head_type == 'eomt':

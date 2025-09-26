@@ -166,6 +166,7 @@ class Mask2FormerHead(nn.Module):
         num_heads: int = 8,
         dim_feedforward: int = 2048,
         mask_threshold: float = 0.5,
+        num_feature_levels: int = 3,
     ):
         super().__init__()
         self.num_classes = num_classes
@@ -183,34 +184,27 @@ class Mask2FormerHead(nn.Module):
         )
         self.query_embed = nn.Embedding(num_queries, hidden_dim)
 
-        # Transformer decoder is attached after pixel decoder, which determines feature levels
-        self.transformer_decoder = None
+        self.transformer_decoder = MultiScaleMaskedTransformerDecoder(
+            d_model=self.hidden_dim,
+            nhead=self.num_heads,
+            num_layers=self.num_transformer_layers,
+            dim_feedforward=self.dim_feedforward,
+            query_embed=self.query_embed,
+            mask_embed=self.mask_embed,
+            num_feature_levels=num_feature_levels,
+            mask_threshold=self.mask_threshold,
+        )
         self.hidden_dim = hidden_dim
         self.num_transformer_layers = num_transformer_layers
         self.num_heads = num_heads
         self.dim_feedforward = dim_feedforward
         self.mask_threshold = mask_threshold
 
-    def _ensure_decoder(self, num_feature_levels: int):
-        if self.transformer_decoder is None:
-            self.transformer_decoder = MultiScaleMaskedTransformerDecoder(
-                d_model=self.hidden_dim,
-                nhead=self.num_heads,
-                num_layers=self.num_transformer_layers,
-                dim_feedforward=self.dim_feedforward,
-                query_embed=self.query_embed,
-                mask_embed=self.mask_embed,
-                num_feature_levels=num_feature_levels,
-                mask_threshold=self.mask_threshold,
-            )
-
     def forward(self, pixel_decoder_outputs: Dict[str, List[torch.Tensor]]) -> Dict[str, torch.Tensor]:
         mask_features = pixel_decoder_outputs['mask_features']
         multi_scale_features = pixel_decoder_outputs['multi_scale_features']
         multi_scale_positional_embeddings = pixel_decoder_outputs['multi_scale_positional_embeddings']
         multi_scale_attention_masks = pixel_decoder_outputs['multi_scale_attention_masks']
-
-        self._ensure_decoder(len(multi_scale_features))
 
         hs, mask_preds = self.transformer_decoder(
             mask_features,
