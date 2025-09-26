@@ -196,8 +196,18 @@ def infer_single(
     with torch.no_grad():
         outputs = model(image.unsqueeze(0).to(device))
 
-    class_logits = outputs["class_logits"][-1][0]
-    mask_logits = outputs["mask_logits"][-1][0]
+    class_logits_out = outputs["class_logits"]
+    mask_logits_out = outputs["mask_logits"]
+
+    if isinstance(class_logits_out, list):
+        class_logits = class_logits_out[-1][0]
+    else:
+        class_logits = class_logits_out[0]
+
+    if isinstance(mask_logits_out, list):
+        mask_logits = mask_logits_out[-1][0]
+    else:
+        mask_logits = mask_logits_out[0]
 
     probs = class_logits.softmax(-1)
     num_classes_cfg = int(cfg.get("num_classes", class_logits.shape[-1]))
@@ -215,6 +225,7 @@ def infer_single(
     scores, cls_indices = fg_probs.max(dim=-1)
     scores = scores.reshape(-1)
     cls_indices = cls_indices.reshape(-1)
+    bg_probs = bg_probs.reshape(-1)
 
     top_k = cfg.get("top_k_queries")
     top_k = int(top_k) if top_k is not None else scores.numel()
