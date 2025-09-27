@@ -570,7 +570,10 @@ class InstanceTrainer:
 
             # Rank queries by classification confidence
             scores = probs
-            top_idx = torch.topk(scores, k=top_k).indices.tolist()
+            k = min(top_k, scores.numel())
+            if k <= 0:
+                continue
+            top_idx = torch.topk(scores, k=k).indices.tolist()
 
             kept_masks: List[np.ndarray] = []
             kept_cats: List[int] = []

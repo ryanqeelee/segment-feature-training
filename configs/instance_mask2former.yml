@@ -1,10 +1,10 @@
 model:
   type: instance_mask2former
   num_classes: 60
-  num_queries: 100
+  num_queries: 64
   head:
     d_model: 768    # 对齐DINOv3隐藏维度
-    num_layers: 4   # 减少解码层降低显存
+    num_layers: 6   # 增强解码表达能力
     include_background: true
 
 dataset:
@@ -21,7 +21,7 @@ dataset:
 
 training:
   epochs: 200
-  learning_rate: 0.000375  # 线性缩放匹配 batch_size=12
+  learning_rate: 0.0006    # 更高学习率加快收敛
   weight_decay: 0.01
   eval_every_epochs: 5
   save_every_epochs: 1
