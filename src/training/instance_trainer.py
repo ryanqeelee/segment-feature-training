@@ -377,7 +377,7 @@ class InstanceTrainer:
             total_loss += step_loss
             steps += 1
 
-            if grad_norm is not None and steps % 50 == 0:
+            if grad_norm is not None and steps % 1000 == 0:
                 logging.getLogger('training').info(
                     "Grad norm (clipped) ≈ %.3f at step %d", grad_norm, steps
                 )
@@ -389,7 +389,7 @@ class InstanceTrainer:
             pbar.set_postfix(postfix, refresh=False)
 
             # Fix: Clear GPU cache periodically to prevent memory buildup
-            if steps % 50 == 0 and torch.cuda.is_available():
+            if steps % 1000 == 0 and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
         avg_loss = total_loss / max(steps, 1)
