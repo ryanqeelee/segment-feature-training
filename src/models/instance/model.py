@@ -59,8 +59,8 @@ class InstanceSegModel(nn.Module):
                 backbone_cfg = {}
 
         # 兼容旧配置中的实例化命名
-        if head_type == 'instance_eomt':
-            head_type = 'eomt'
+        if head_type.startswith('instance_'):
+            head_type = head_type[len('instance_'):]
 
         # backbone (frozen by default)
         backbone_kwargs = {

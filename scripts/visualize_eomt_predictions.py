@@ -117,10 +117,11 @@ def build_model(config: Optional[Dict[str, any]], config_path: str, checkpoint_p
         )
 
     if head_type == "mask2former":
-        model.head.include_background = include_background
-        out_dim = num_classes + 1 if include_background else num_classes
-        if model.head.class_head.out_features != out_dim:
-            model.head.class_head = torch.nn.Linear(head_d_model, out_dim)
+        if hasattr(model.head, "class_embed"):
+            model.head.include_background = include_background
+            out_dim = num_classes + 1 if include_background else num_classes
+            if model.head.class_embed.out_features != out_dim:
+                model.head.class_embed = torch.nn.Linear(head_d_model, out_dim)
 
     if head_type == "eomt":
         from models.instance.eomt_head import EoMTHead

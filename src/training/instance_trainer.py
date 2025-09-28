@@ -341,6 +341,19 @@ class InstanceTrainer:
                 if torch.isfinite(grad_norm_tensor):
                     grad_norm = float(grad_norm_tensor)
 
+            if grad_norm is None:
+                total_norm = torch.norm(torch.stack([
+                    p.grad.detach().norm(2)
+                    for p in self.model.parameters()
+                    if p.grad is not None
+                ]), 2).item()
+                grad_norm = total_norm
+
+            if steps % 100 == 0 or grad_norm > 10.0:
+                logging.getLogger('training').info(
+                    "Grad norm ≈ %.3f at global step %d", grad_norm, steps
+                )
+
             self.scaler.step(self.optimizer)
             self.scaler.update()
 
