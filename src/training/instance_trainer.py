@@ -124,6 +124,14 @@ class InstanceTrainer:
             name = group.get('name', 'default')
             self.param_groups_by_name.setdefault(name, []).append(group)
         self.base_lr = float(training_cfg.get('learning_rate', 1e-4))
+        self.max_grad_norm: Optional[float] = None
+        if 'gradient_clipping' in training_cfg:
+            try:
+                clip_val = float(training_cfg.get('gradient_clipping', 0.0))
+                if clip_val > 0:
+                    self.max_grad_norm = clip_val
+            except (TypeError, ValueError):
+                self.max_grad_norm = None
 
         # 从配置文件读取损失权重
         loss_weights: Dict[str, float] = {}
@@ -248,7 +256,6 @@ class InstanceTrainer:
             self.use_eomt_loss = False
 
         # Optional: set by external controller if available
-        self.max_grad_norm: Optional[float] = None
 
     def train_one_epoch(self, loader: DataLoader, epoch: int, total_epochs: Optional[int] = None) -> Dict[str, float]:
         self.model.train()
@@ -339,20 +346,25 @@ class InstanceTrainer:
                     self.model.parameters(), max_norm=float(self.max_grad_norm)
                 )
                 if torch.isfinite(grad_norm_tensor):
-                    grad_norm = float(grad_norm_tensor)
+                    grad_norm = min(float(grad_norm_tensor), float(self.max_grad_norm))
 
             if grad_norm is None:
-                total_norm = torch.norm(torch.stack([
-                    p.grad.detach().norm(2)
-                    for p in self.model.parameters()
-                    if p.grad is not None
-                ]), 2).item()
-                grad_norm = total_norm
+                grads = [p.grad.detach().norm(2) for p in self.model.parameters() if p.grad is not None]
+                if grads:
+                    grad_norm = torch.norm(torch.stack(grads), 2).item()
 
-            if steps % 100 == 0 or grad_norm > 10.0:
-                logging.getLogger('training').info(
-                    "Grad norm ≈ %.3f at global step %d", grad_norm, steps
-                )
+            if grad_norm is not None:
+                base = float(self.max_grad_norm) if self.max_grad_norm else 5.0
+                threshold = base * 5.0
+                severe_threshold = base * 10.0
+                if grad_norm > severe_threshold:
+                    logging.getLogger('training').warning(
+                        "Grad norm spike: %.3f at step %d", grad_norm, steps
+                    )
+                elif grad_norm > threshold and steps % 500 == 0:
+                    logging.getLogger('training').info(
+                        "Grad norm elevated: %.3f (step %d)", grad_norm, steps
+                    )
 
             self.scaler.step(self.optimizer)
             self.scaler.update()
