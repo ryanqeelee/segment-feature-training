@@ -12,3 +12,4 @@ nohup.out
 outputs/
 runs/
 models/
+!src/models/
