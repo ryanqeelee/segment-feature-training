@@ -205,6 +205,8 @@ class EoMTLoss(nn.Module):
                 intersection = (src_probs * tgt_flat).sum(-1)
                 union = src_probs.sum(-1) + tgt_flat.sum(-1)
                 dice = 1.0 - (2.0 * intersection + _EPSILON) / (union + _EPSILON)
+                # ✅ FIX: Clamp dice to [0, 1] range (prevents numerical issues)
+                dice = torch.clamp(dice, 0.0, 1.0)
                 losses.append(dice.mean())
             else:
                 losses.append(
@@ -292,11 +294,22 @@ class EoMTHead(nn.Module):
         self.query_embed = nn.Embedding(num_queries, self.embed_dim)
         self.query_pos = nn.Parameter(torch.randn(num_queries, self.embed_dim) * 0.02)
 
+        # ✅ FIX: Add LayerNorm for query and patch tokens (critical for convergence)
+        # Based on official EOMT implementation: queries and patches need separate normalization
+        self.query_norm = nn.LayerNorm(self.embed_dim, eps=1e-6)
+        self.patch_norm = nn.LayerNorm(self.embed_dim, eps=1e-6)
+
         # Prediction heads
         self.query_proj = nn.Linear(self.embed_dim, d_model)
         self.class_head = nn.Linear(d_model, num_classes + 1)
         self.mask_embed = nn.Linear(d_model, mask_feature_dim)
-        self.patch_proj = nn.Conv2d(self.embed_dim, mask_feature_dim, kernel_size=1, bias=False)
+
+        # ✅ FIX: Add activation and normalization to patch_proj (improves mask quality)
+        self.patch_proj = nn.Sequential(
+            nn.Conv2d(self.embed_dim, mask_feature_dim, kernel_size=1, bias=False),
+            nn.GroupNorm(min(32, mask_feature_dim), mask_feature_dim),
+            nn.GELU()
+        )
 
         upsample_steps = max(1, int(math.log2(patch_size)) - 2)
         self.mask_upsample = nn.Sequential(*[ScaleBlock(mask_feature_dim) for _ in range(upsample_steps)])
@@ -323,7 +336,10 @@ class EoMTHead(nn.Module):
         nn.init.xavier_uniform_(self.mask_embed.weight)
         if self.mask_embed.bias is not None:
             nn.init.constant_(self.mask_embed.bias, 0.0)
-        nn.init.kaiming_normal_(self.patch_proj.weight, mode="fan_out", nonlinearity="relu")
+        # ✅ FIX: Initialize patch_proj (now Sequential)
+        for layer in self.patch_proj:
+            if isinstance(layer, nn.Conv2d):
+                nn.init.kaiming_normal_(layer.weight, mode="fan_out", nonlinearity="relu")
 
     # ------------------------------------------------------------------
     # Helper utilities
@@ -345,17 +361,25 @@ class EoMTHead(nn.Module):
         norm_tokens: torch.Tensor,
         grid_hw: Tuple[int, int],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # ✅ FIX: Apply LayerNorm to query tokens (critical!)
+        # Official EOMT: queries need separate normalization before projection
         queries_768 = norm_tokens[:, : self.num_queries, :]
+        queries_768 = self.query_norm(queries_768)  # ✅ Added
         query_features = self.query_proj(queries_768)
         class_logits = self.class_head(query_features)
 
+        # ✅ FIX: Apply LayerNorm to patch tokens (critical!)
+        # Official EOMT: patches need separate normalization before mask generation
         mask_embedding = self.mask_embed(query_features)
         patch_tokens = norm_tokens[:, self.num_queries + self.num_prefix_tokens :, :]
+        patch_tokens = self.patch_norm(patch_tokens)  # ✅ Added
         B = patch_tokens.shape[0]
         patch_map = patch_tokens.transpose(1, 2).reshape(B, self.embed_dim, *grid_hw)
         mask_features = self.mask_upsample(self.patch_proj(patch_map))
-        scale = math.sqrt(self.mask_feature_dim)
-        mask_logits = torch.einsum("bqc,bdhw->bqhw", mask_embedding, mask_features) / scale
+
+        # ✅ FIX: Increase scale factor for better gradient flow
+        scale = math.sqrt(self.mask_feature_dim) * 2.0  # ✅ Modified
+        mask_logits = torch.einsum("bqc,bchw->bqhw", mask_embedding, mask_features) / scale
         retrieval_query_features = (
             self._l2_normalize(query_features)
             if self.feature_norm

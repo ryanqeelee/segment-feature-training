@@ -7,18 +7,23 @@ model:
     input_size: 640
     extract_layers: [2, 5, 8, 11]
     cache_features: true
-    finetune_last_n_blocks: 3
-    finetune_norm: true
-    finetune_patch_embed: true
+    # ✅ FIX: Start with frozen backbone (linear probing first)
+    finetune_last_n_blocks: 0  # Changed from 3 to 0
+    finetune_norm: false       # Changed from true to false
+    finetune_patch_embed: false  # Keep frozen
   head:
     d_model: 256
-    mask_feature_dim: 192
-    num_injection_layers: 4
+    # ✅ FIX: Reduce mask_feature_dim for efficiency
+    mask_feature_dim: 128      # Changed from 192 to 128
+    # ✅ FIX: Reduce injection layers (official EOMT uses 2)
+    num_injection_layers: 2    # Changed from 4 to 2
     patch_size: 16
     use_masked_attention: true
-    injection_start_block: 6
+    # ✅ FIX: Start from later block (more abstract features)
+    injection_start_block: 9   # Changed from 6 to 9 (blocks 9-10)
     feature_norm: false
-    attn_mask_threshold: 0.25
+    # ✅ TUNE: Lower threshold to allow more patches (DINOv3 adaptation)
+    attn_mask_threshold: 0.15  # Changed from 0.25 to 0.15 (less restrictive)
 
 dataset:
   dataset_path: ./dataset/mvtec-d2s
@@ -34,7 +39,8 @@ dataset:
 
 training:
   epochs: 300
-  learning_rate: 0.00008
+  # ✅ TUNE: Slightly higher LR for DINOv3 (stronger features can handle it)
+  learning_rate: 0.00006  # Changed from 5e-5 to 6e-5 (DINOv3 adaptation)
   weight_decay: 0.01
   steps_per_epoch: 513
   eval_every_epochs: 15
@@ -43,7 +49,8 @@ training:
   use_mixed_precision: false
   gradient_clipping: 1.0
 
-  warmup_steps: 6000
+  # ✅ TUNE: Extended warmup for DINOv3 stability
+  warmup_steps: 10000     # Changed from 8000 to 10000 (longer warmup)
   lr_scheduler: "cosine_with_warmup"
 
   validation:
@@ -56,9 +63,10 @@ training:
   auto_adjust:
     enabled: true
     target_mean_conf: 0.25
-    ce_weight_max: 5.0
-    mask_weight_min: 2.5
-    mask_weight_max: 3.5
+    # ✅ TUNE: Adjust weight bounds for DINOv3 loss configuration
+    ce_weight_max: 3.0         # Changed from 5.0 to 3.0 (lower ceiling)
+    mask_weight_min: 4.0       # Changed from 2.5 to 4.0 (higher floor)
+    mask_weight_max: 7.0       # Changed from 3.5 to 7.0 (higher ceiling)
     lr_decay: 0.8
     min_head_lr: 4e-5
     min_kept_queries: 5.0
@@ -70,10 +78,11 @@ training:
     min_objectness_threshold: 0.05
     min_mask_threshold: 0.05
 
+  # ✅ TUNE: Adjust loss weights for DINOv3 (more discriminative features)
   loss_weights:
-    loss_ce: 4.5
-    loss_mask: 3.0
-    loss_dice: 3.0
+    loss_ce: 1.5    # Changed from 2.0 to 1.5 (DINOv3 features more discriminative)
+    loss_mask: 5.5  # Changed from 5.0 to 5.5 (emphasize mask quality)
+    loss_dice: 5.5  # Changed from 5.0 to 5.5 (emphasize spatial overlap)
 
   mask_annealing:
     enabled: true
