@@ -31,6 +31,7 @@ sys.path.insert(0, str(project_root / 'src'))
 
 from models.instance.model import InstanceSegModel
 from models.instance.yolo11_seg_model import YOLO11SegInstanceModel
+from models.instance.yolo12_seg_model import YOLO12SegInstanceModel
 from data.mvtec_instance_dataset import create_instance_dataloaders
 from training.instance_trainer import InstanceTrainer
 from utils.logging_utils import setup_training_logger
@@ -63,7 +64,7 @@ def parse_arguments():
         '--model-type',
         type=str,
         default=None,
-        choices=['instance_mask2former', 'instance_eomt', 'instance_yolo11', 'training', 'production', 'lightweight', 'pure_linear_probing', 'legacy'],
+        choices=['instance_mask2former', 'instance_eomt', 'instance_yolo11', 'instance_yolo12', 'training', 'production', 'lightweight', 'pure_linear_probing', 'legacy'],
         help='Model configuration type (overrides config file if specified)'
     )
     
@@ -285,6 +286,16 @@ def create_model_and_optimizer(config: Dict[str, Any], args, device):
             width_mult=head_cfg.get('width_mult', 0.75),
             embedding_dim=head_cfg.get('embedding_dim', 256),
         )
+    elif model_type == 'instance_yolo12':
+        head_cfg = model_config.get('head', {}) if isinstance(model_config.get('head', {}), dict) else {}
+        model = YOLO12SegInstanceModel(
+            num_classes=num_classes,
+            num_queries=model_config.get('num_queries', 100),
+            proto_channels=head_cfg.get('proto_channels', 32),
+            width_mult=head_cfg.get('width_mult', 0.75),
+            embedding_dim=head_cfg.get('embedding_dim', 256),
+            use_attention=head_cfg.get('use_attention', True),
+        )
     else:
         # Create model (instance pipeline only)
         if model_type == 'instance_mask2former':
@@ -386,7 +397,7 @@ def create_training_controller(model, config: Dict[str, Any], args):
     })
     
     # Create trainer
-    if args.model_type in ('instance_mask2former', 'instance_eomt', 'instance_yolo11'):
+    if args.model_type in ('instance_mask2former', 'instance_eomt', 'instance_yolo11', 'instance_yolo12'):
         # Simple AdamW with model parameter groups
         base_lr = training_config.get('learning_rate', 1e-4)
         param_groups = model.get_parameter_groups(base_lr)
@@ -517,7 +528,7 @@ def run_training(args, config: Dict[str, Any]):
         effective_model_type = args.model_type or model_config.get('type', 'instance_eomt')
         total_epochs = args.epochs or training_config.get('epochs', config.get('training', {}).get('epochs', 10))
 
-        if effective_model_type in ('instance_mask2former', 'instance_eomt', 'instance_yolo11'):
+        if effective_model_type in ('instance_mask2former', 'instance_eomt', 'instance_yolo11', 'instance_yolo12'):
             # Minimal training loop for instance trainer
             history = {'train_loss': []}
             device = torch.device('cuda' if torch.cuda.is_available() and not args.no_cuda else 'cpu')

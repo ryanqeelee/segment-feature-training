@@ -1,0 +1,68 @@
+# configs/instance_yolo12.yml
+# YOLO12 实例分割训练配置（基于 C3k2 + Area Attention）
+# 目标：对比 YOLO11 性能，验证 C3k2 和 Area Attention 的提升效果
+# RELEVANT FILES:scripts/train_segmentation.py,src/models/instance/yolo12_seg_model.py
+
+model:
+  type: instance_yolo12
+  num_classes: 60
+  num_queries: 100
+  head:
+    width_mult: 0.75           # 与 YOLO11 保持一致
+    proto_channels: 32         # 原型掩码通道数
+    embedding_dim: 256         # 特征嵌入维度
+    use_attention: true        # 启用 Area Attention
+
+dataset:
+  dataset_path: ./dataset/mvtec-d2s
+  batch_size: 128              # A100 可支持大批量
+  num_workers: 16              # 数据加载并行度
+  image_size: [640, 640]
+  distributed: false
+  augmentation:
+    multi_scale_training: true
+    scale_range: [0.6, 1.0]    # 多尺度训练范围
+    geometric_prob: 0.8        # 几何变换概率
+    photometric_prob: 0.7      # 光度变换概率
+
+training:
+  epochs: 200                  # 完整训练轮数
+  learning_rate: 0.002         # 初始学习率
+  weight_decay: 0.0005         # 权重衰减
+  eval_every_epochs: 5         # 验证频率
+  save_every_epochs: 1         # 保存频率
+  keep_last_n_checkpoints: 20  # 保留最近 N 个 checkpoint
+  use_mixed_precision: true    # FP16 混合精度训练
+  gradient_clipping: 1.0       # 梯度裁剪阈值
+
+  warmup_steps: 1000           # 学习率 warmup 步数
+  lr_scheduler: "cosine_with_warmup"
+
+  # YOLO12 训练策略
+  training_strategy: "progressive"
+  freeze_backbone_epochs: 0    # 不冻结 backbone（端到端训练）
+  partial_unfreeze_epochs: 0
+
+  # 损失函数权重
+  loss_weights:
+    loss_ce: 1.5               # 分类损失权重
+    loss_mask: 4.0             # 掩码损失权重
+    loss_dice: 4.0             # Dice 损失权重
+    loss_retrieval: 0.5        # 检索损失权重
+    matching_min_iou: 0.1      # 匈牙利匹配最小 IoU
+    matching_cpu_threshold: 2048
+
+  # 推理配置
+  inference:
+    objectness_threshold: 0.05
+    top_k_queries: 80
+    mask_binary_threshold: 0.15
+    min_area_ratio: 0.0002
+
+logging:
+  log_dir: ./logs
+  tensorboard_dir: ./runs
+
+paths:
+  checkpoint_dir: ./checkpoints/yolo12
+  log_dir: ./logs/yolo12
