@@ -1,10 +1,10 @@
 model:
   type: instance_mask2former
   num_classes: 60
-  num_queries: 64
+  num_queries: 128
   head:
     d_model: 768    # 对齐DINOv3隐藏维度
-    num_layers: 6   # 增强解码表达能力
+    num_layers: 10  # 进一步增加解码深度
     include_background: true
 
 dataset:
@@ -15,22 +15,27 @@ dataset:
   distributed: false
   augmentation:
     multi_scale_training: true
-    scale_range: [0.8, 1.0]
-    geometric_prob: 0.6
-    photometric_prob: 0.4
+    scale_range: [0.6, 1.0]
+    geometric_prob: 0.7
+    photometric_prob: 0.5
 
 training:
   epochs: 200
-  learning_rate: 0.0004    # 降低学习率提升稳定性
+  learning_rate: 0.0003
   weight_decay: 0.01
   eval_every_epochs: 5
   save_every_epochs: 1
   keep_last_n_checkpoints: 10
   use_mixed_precision: true
-  gradient_clipping: 0.5
+  gradient_clipping: 1.0
   # Fixed: Add learning rate warmup
   warmup_steps: 2000
   lr_scheduler: "cosine_with_warmup"
+  inference:
+    objectness_threshold: 0.02
+    top_k_queries: 96
+    mask_binary_threshold: 0.4
+    min_area_ratio: 0.0005
 
 logging:
   log_dir: ./logs
