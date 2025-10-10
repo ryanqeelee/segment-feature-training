@@ -340,29 +340,42 @@ class InstanceTrainer:
             self.scaler.unscale_(self.optimizer)
 
             grad_norm = None
+            raw_grad_norm = None
             # Gradient clipping if configured
             if self.max_grad_norm is not None and self.max_grad_norm > 0:
                 grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
                     self.model.parameters(), max_norm=float(self.max_grad_norm)
                 )
                 if torch.isfinite(grad_norm_tensor):
-                    grad_norm = min(float(grad_norm_tensor), float(self.max_grad_norm))
+                    raw_grad_norm = float(grad_norm_tensor)
+                    grad_norm = min(raw_grad_norm, float(self.max_grad_norm))
 
             if grad_norm is None:
                 grads = [p.grad.detach().norm(2) for p in self.model.parameters() if p.grad is not None]
                 if grads:
                     grad_norm = torch.norm(torch.stack(grads), 2).item()
+                    raw_grad_norm = grad_norm
 
             if grad_norm is not None:
+                logger_grad = logging.getLogger('training')
                 base = float(self.max_grad_norm) if self.max_grad_norm else 5.0
                 threshold = base * 5.0
                 severe_threshold = base * 10.0
+                if raw_grad_norm is not None and self.max_grad_norm:
+                    clipped_flag = raw_grad_norm > self.max_grad_norm
+                    if clipped_flag and steps % 200 == 0:
+                        logger_grad.info(
+                            "Grad norm clipped: raw=%.3f -> clipped=%.3f (step %d)",
+                            raw_grad_norm,
+                            grad_norm,
+                            steps,
+                        )
                 if grad_norm > severe_threshold:
-                    logging.getLogger('training').warning(
+                    logger_grad.warning(
                         "Grad norm spike: %.3f at step %d", grad_norm, steps
                     )
                 elif grad_norm > threshold and steps % 500 == 0:
-                    logging.getLogger('training').info(
+                    logger_grad.info(
                         "Grad norm elevated: %.3f (step %d)", grad_norm, steps
                     )
 
@@ -379,7 +392,10 @@ class InstanceTrainer:
 
             if grad_norm is not None and steps % 1000 == 0:
                 logging.getLogger('training').info(
-                    "Grad norm (clipped) ≈ %.3f at step %d", grad_norm, steps
+                    "Grad norm status @ step %d: raw=%.3f, clipped=%.3f",
+                    steps,
+                    raw_grad_norm if raw_grad_norm is not None else grad_norm,
+                    grad_norm,
                 )
 
             # Enhanced per-step loss display - Fix: Clear intermediate tensors for memory
