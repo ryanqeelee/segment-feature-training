@@ -361,15 +361,14 @@ class InstanceTrainer:
                 base = float(self.max_grad_norm) if self.max_grad_norm else 5.0
                 threshold = base * 5.0
                 severe_threshold = base * 10.0
-                if raw_grad_norm is not None and self.max_grad_norm:
-                    clipped_flag = raw_grad_norm > self.max_grad_norm
-                    if clipped_flag and steps % 200 == 0:
-                        logger_grad.info(
-                            "Grad norm clipped: raw=%.3f -> clipped=%.3f (step %d)",
-                            raw_grad_norm,
-                            grad_norm,
-                            steps,
-                        )
+                # Log clipping status at the configured interval
+                if raw_grad_norm is not None and self.max_grad_norm and steps % 1000 == 0:
+                    logger_grad.info(
+                        "Grad norm status @ step %d: raw=%.3f, clipped=%.3f",
+                        steps,
+                        raw_grad_norm,
+                        grad_norm,
+                    )
                 if grad_norm > severe_threshold:
                     logger_grad.warning(
                         "Grad norm spike: %.3f at step %d", grad_norm, steps
@@ -390,13 +389,7 @@ class InstanceTrainer:
             total_loss += step_loss
             steps += 1
 
-            if grad_norm is not None and steps % 1000 == 0:
-                logging.getLogger('training').info(
-                    "Grad norm status @ step %d: raw=%.3f, clipped=%.3f",
-                    steps,
-                    raw_grad_norm if raw_grad_norm is not None else grad_norm,
-                    grad_norm,
-                )
+            # No additional grad norm logging here to avoid duplicate entries
 
             # Enhanced per-step loss display - Fix: Clear intermediate tensors for memory
             postfix = {'loss': f"{step_loss:.4f}"}
@@ -785,7 +778,10 @@ class InstanceTrainer:
 
                 if should_monitor_objectness:
                     logits = outputs['class_logits'][-1] if isinstance(outputs['class_logits'], list) else outputs['class_logits']
-                    objectness_probs_all.append(logits.softmax(-1).detach().cpu())
+                    probs = torch.softmax(logits, dim=-1)
+                    fg_probs, bg_probs = probs[..., :-1], probs[..., -1]
+                    max_fg = fg_probs.max(dim=-1).values
+                    objectness_probs_all.append(torch.stack([max_fg, bg_probs], dim=-1).detach().cpu())
         kept_counts = debug_stats['kept_per_image']
         logger = logging.getLogger('training')
         if len(kept_counts) > 0:
@@ -793,17 +789,22 @@ class InstanceTrainer:
 
         # 🔍 专家建议：分析objectness分布 (检查是否为理想的双峰分布)
         if should_monitor_objectness and objectness_probs_all:
-            all_probs = torch.cat(objectness_probs_all, dim=0).flatten()  # [N*B*Q]
+            stats_tensor = torch.cat(objectness_probs_all, dim=0)  # [N*B*Q, 2] -> [max_fg, bg]
+            max_fg = stats_tensor[:, 0]
+            bg_prob = stats_tensor[:, 1]
 
-            # 计算分布统计
-            mean_prob = all_probs.mean().item()
-            std_prob = all_probs.std().item()
-            low_conf_ratio = (all_probs < 0.3).float().mean().item()  # 低置信度比例
-            high_conf_ratio = (all_probs > 0.7).float().mean().item()  # 高置信度比例
-            middle_conf_ratio = ((all_probs >= 0.3) & (all_probs <= 0.7)).float().mean().item()  # 中等置信度比例
+            mean_fg = max_fg.mean().item()
+            std_fg = max_fg.std().item()
+            low_conf_ratio = (max_fg < 0.3).float().mean().item()
+            high_conf_ratio = (max_fg > 0.7).float().mean().item()
+            middle_conf_ratio = ((max_fg >= 0.3) & (max_fg <= 0.7)).float().mean().item()
+
+            mean_bg = bg_prob.mean().item()
+            std_bg = bg_prob.std().item()
 
             logger.info(f"🔍 Objectness分布分析 (Epoch {epoch}):")
-            logger.info(f"   - 平均置信度: {mean_prob:.3f} ± {std_prob:.3f}")
+            logger.info(f"   - 前景最大置信度: {mean_fg:.3f} ± {std_fg:.3f}")
+            logger.info(f"   - 背景平均概率: {mean_bg:.3f} ± {std_bg:.3f}")
             logger.info(f"   - 低置信度 (<0.3): {low_conf_ratio:.1%}")
             logger.info(f"   - 中等置信度 (0.3-0.7): {middle_conf_ratio:.1%}")
             logger.info(f"   - 高置信度 (>0.7): {high_conf_ratio:.1%}")
@@ -947,22 +948,17 @@ class InstanceTrainer:
             else:
                 print(f"   🔍 类别匹配良好，mAP为0可能因为IoU不足或mask质量问题")
 
-        avg_fg_conf = 0.0
-        if debug_stats['fg_conf_count'] > 0:
-            avg_fg_conf = debug_stats['fg_conf_sum'] / debug_stats['fg_conf_count']
-        avg_bg_prob = 0.0
-        if debug_stats['image_count'] > 0:
-            avg_bg_prob = debug_stats['bg_prob_sum'] / debug_stats['image_count']
-
         metrics = evaluate_coco_instance(coco_gt, all_results)
-        metrics['mean_conf'] = avg_fg_conf
-        metrics['avg_bg_prob'] = avg_bg_prob
+        if should_monitor_objectness and objectness_probs_all:
+            stats_tensor = torch.cat(objectness_probs_all, dim=0)
+            metrics['mean_conf'] = float(stats_tensor[:, 0].mean().item())
+            metrics['avg_bg_prob'] = float(stats_tensor[:, 1].mean().item())
         metrics['avg_kept'] = float(sum(kept_counts) / len(kept_counts)) if kept_counts else 0.0
         logger.info(
             f"Validation debug: preds={debug_stats['total_predictions']} "
             f"filtered(score={debug_stats['filtered_score']}, background={debug_stats['filtered_background']}, "
             f"area={debug_stats['filtered_area']}, nms={debug_stats['filtered_nms']}) "
-            f"mean_conf={avg_fg_conf:.3f}, mean_bg={avg_bg_prob:.3f}"
+            f"mean_conf={metrics.get('mean_conf', float('nan')):.3f}, mean_bg={metrics.get('avg_bg_prob', float('nan')):.3f}"
         )
         if retrieval_metrics:
             metrics.update(retrieval_metrics)
