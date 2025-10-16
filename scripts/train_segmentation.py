@@ -405,18 +405,27 @@ def create_training_controller(model, config: Dict[str, Any], args):
         
         # Fixed: Add learning rate scheduler with warmup
         scheduler = None
-        if training_config.get('lr_scheduler') == 'cosine_with_warmup':
+        scheduler_type = training_config.get('lr_scheduler')
+        if scheduler_type == 'cosine_with_warmup':
             warmup_steps = training_config.get('warmup_steps', 1000)
             total_steps = training_config.get('epochs', 80) * training_config.get('steps_per_epoch', 500)  # estimate
             from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
-            
-            # Create warmup scheduler (linear from 0 to base_lr)
+
             warmup_scheduler = LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=warmup_steps)
-            # Create cosine annealing scheduler
-            cosine_scheduler = CosineAnnealingLR(optimizer, T_max=total_steps - warmup_steps)
-            # Combine them
+            cosine_scheduler = CosineAnnealingLR(optimizer, T_max=max(1, total_steps - warmup_steps))
             scheduler = SequentialLR(optimizer, schedulers=[warmup_scheduler, cosine_scheduler], milestones=[warmup_steps])
-        
+        elif scheduler_type == 'cosine_with_warm_restart':
+            warmup_steps = training_config.get('warmup_steps', 1000)
+            steps_per_epoch = training_config.get('steps_per_epoch', 500)
+            restart_epochs = training_config.get('restart_period_epochs', 30)
+            restart_steps = max(1, int(restart_epochs * steps_per_epoch))
+            min_lr = training_config.get('min_lr', base_lr * 0.1)
+            from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, LinearLR, SequentialLR
+
+            warmup_scheduler = LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=warmup_steps)
+            cosine_scheduler = CosineAnnealingWarmRestarts(optimizer, T_0=restart_steps, T_mult=1, eta_min=min_lr)
+            scheduler = SequentialLR(optimizer, schedulers=[warmup_scheduler, cosine_scheduler], milestones=[warmup_steps])
+
         trainer = InstanceTrainer(model, optimizer, torch.device(training_config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu')), scheduler=scheduler, config=config)
         # Configure gradient clipping from config if provided
         if 'gradient_clipping' in training_config:
@@ -571,6 +580,12 @@ def run_training(args, config: Dict[str, Any]):
                         scaler_state = trainer.scaler.state_dict()
                     except Exception:
                         scaler_state = None
+                ema_state = None
+                if getattr(trainer, 'use_ema', False):
+                    try:
+                        ema_state = {k: v.detach().cpu() for k, v in trainer.ema_state.items()}
+                    except Exception:
+                        ema_state = None
                 ckpt = {
                     'epoch': epoch_num,
                     'model_state_dict': model.state_dict(),
@@ -580,6 +595,8 @@ def run_training(args, config: Dict[str, Any]):
                     'metrics': metrics or {},
                     'config': config,
                 }
+                if ema_state is not None:
+                    ckpt['ema_state_dict'] = ema_state
                 path = checkpoint_dir / f'checkpoint_epoch_{epoch_num:04d}.pth'
                 torch.save(ckpt, path)
                 if is_best:
@@ -632,6 +649,12 @@ def run_training(args, config: Dict[str, Any]):
                                             trainer.scaler.load_state_dict(loaded['scaler_state_dict'])
                                         except Exception as e:
                                             logger.warning(f"Failed to load scaler state: {e}")
+                            ema_state = loaded.get('ema_state_dict', None)
+                            if ema_state is not None and hasattr(trainer, 'load_ema_state'):
+                                try:
+                                    trainer.load_ema_state(ema_state)
+                                except Exception as e:
+                                    logger.warning(f"Failed to load EMA state: {e}")
                             start_epoch = int(loaded.get('epoch', 0))
                             best_map = float(loaded.get('metrics', {}).get('mAP', best_map))
                             logger.info(f"Resumed from {ckpt_path} @ epoch {start_epoch}")

@@ -70,6 +70,11 @@ class MVTecInstanceDataset(Dataset):
             scale_range = [0.8, 1.2]
         geometric_prob = float(aug.get('geometric_prob', 0.5))
         photometric_prob = float(aug.get('photometric_prob', 0.3))
+        occlusion_prob = float(aug.get('occlusion_prob', 0.0))
+        cutout_holes = int(aug.get('cutout_holes', 6))
+        cutout_size = aug.get('cutout_size', [0.05, 0.2])
+        if not isinstance(cutout_size, (list, tuple)) or len(cutout_size) != 2:
+            cutout_size = [0.05, 0.2]
 
         if self.is_training:
             geos = []
@@ -90,13 +95,42 @@ class MVTecInstanceDataset(Dataset):
                 A.GaussNoise(var_limit=(10, 50), p=1.0),
                 A.GaussianBlur(blur_limit=3, p=1.0),
             ], p=0.2)
-            return A.Compose([
-                *geos,
+            occlusion = None
+            if occlusion_prob > 0.0:
+                occlusion_transforms = []
+                if hasattr(A, "Cutout"):
+                    occlusion_transforms.append(
+                        A.Cutout(
+                            num_holes=cutout_holes,
+                            max_h_size=int(cutout_size[1] * H),
+                            max_w_size=int(cutout_size[1] * W),
+                            fill_value=0,
+                            p=1.0,
+                        )
+                    )
+                occlusion_transforms.append(
+                    A.CoarseDropout(
+                        max_holes=cutout_holes * 2,
+                        max_height=cutout_size[1],
+                        max_width=cutout_size[1],
+                        min_height=cutout_size[0],
+                        min_width=cutout_size[0],
+                        fill_value=0,
+                        p=1.0,
+                    )
+                )
+                occlusion = A.OneOf(occlusion_transforms, p=occlusion_prob)
+
+            pipeline = [*geos]
+            if occlusion is not None:
+                pipeline.append(occlusion)
+            pipeline.extend([
                 photo,
                 noise_blur,
                 A.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
                 ToTensorV2()
-            ], is_check_shapes=False)
+            ])
+            return A.Compose(pipeline, is_check_shapes=False)
         else:
             return A.Compose([
                 A.Resize(H, W),
@@ -235,5 +269,3 @@ def create_instance_dataloaders(dataset_path: str,
     train_loader = create_instance_dataloader(dataset_path, 'train', batch_size, num_workers, image_size, shuffle=not distributed, augmentation=aug)
     val_loader = create_instance_dataloader(dataset_path, 'val', batch_size, num_workers, image_size, shuffle=False, augmentation=aug)
     return train_loader, val_loader
-
-

@@ -133,6 +133,13 @@ class InstanceTrainer:
             except (TypeError, ValueError):
                 self.max_grad_norm = None
 
+        self.use_ema = bool(training_cfg.get('use_ema', True))
+        self.ema_decay = float(training_cfg.get('ema_decay', 0.999))
+        self.ema_state: Dict[str, torch.Tensor] = {}
+        self._ema_backup: Optional[Dict[str, torch.Tensor]] = None
+        if self.use_ema:
+            self._init_ema()
+
         # 从配置文件读取损失权重
         loss_weights: Dict[str, float] = {}
         if 'loss_weights' in training_cfg:
@@ -380,6 +387,9 @@ class InstanceTrainer:
 
             self.scaler.step(self.optimizer)
             self.scaler.update()
+
+            if self.use_ema:
+                self._update_ema()
 
             # Fixed: Step scheduler if available
             if self.scheduler is not None:
@@ -730,6 +740,10 @@ class InstanceTrainer:
 
     def validate(self, loader: DataLoader, coco_gt, epoch: int = 0) -> Dict[str, float]:
         self.model.eval()
+        ema_swapped = False
+        if self.use_ema:
+            self._swap_to_ema()
+            ema_swapped = True
         all_results: List[Dict[str, Any]] = []
         objectness_probs_all: List[torch.Tensor] = []
         should_monitor_objectness = bool(getattr(self, 'monitor_objectness', False))
@@ -747,41 +761,45 @@ class InstanceTrainer:
         }
         retrieval_samples: Optional[List[Dict[str, Any]]] = None
 
-        with torch.no_grad():
-            # 🚀 验证优化：允许通过配置限制验证batch数
-            max_val_batches = self.max_val_batches
-            retrieval_samples = [] if self.enable_retrieval_monitor else None
-            for batch_idx, batch in enumerate(tqdm(loader, desc="Validating", leave=False)):
-                if max_val_batches is not None and batch_idx >= max_val_batches:
-                    print(f"⚠️ 验证优化：仅评估前 {max_val_batches} 个batch以控制时长")
-                    break
-                images = batch['image'].to(self.device, non_blocking=True)
-                image_ids = batch['image_id'] if isinstance(batch['image_id'], list) else batch['image_id'].tolist()
-                outputs = self.model(images)
+        try:
+            with torch.no_grad():
+                # 🚀 验证优化：允许通过配置限制验证batch数
+                max_val_batches = self.max_val_batches
+                retrieval_samples = [] if self.enable_retrieval_monitor else None
+                for batch_idx, batch in enumerate(tqdm(loader, desc="Validating", leave=False)):
+                    if max_val_batches is not None and batch_idx >= max_val_batches:
+                        print(f"⚠️ 验证优化：仅评估前 {max_val_batches} 个batch以控制时长")
+                        break
+                    images = batch['image'].to(self.device, non_blocking=True)
+                    image_ids = batch['image_id'] if isinstance(batch['image_id'], list) else batch['image_id'].tolist()
+                    outputs = self.model(images)
 
-                retrieval_feats = None
-                if retrieval_samples is not None and hasattr(self.model, 'head') and hasattr(self.model.head, 'get_retrieval_features'):
-                    try:
-                        retrieval_feats = self.model.head.get_retrieval_features(outputs, fuse=self.retrieval_fuse_mode)
-                    except Exception:
-                        retrieval_feats = None
+                    retrieval_feats = None
+                    if retrieval_samples is not None and hasattr(self.model, 'head') and hasattr(self.model.head, 'get_retrieval_features'):
+                        try:
+                            retrieval_feats = self.model.head.get_retrieval_features(outputs, fuse=self.retrieval_fuse_mode)
+                        except Exception:
+                            retrieval_feats = None
 
-                res = self._to_coco_results(
-                    outputs,
-                    batch,
-                    image_ids,
-                    debug_accumulator=debug_stats,
-                    retrieval_features=retrieval_feats,
-                    retrieval_store=retrieval_samples,
-                )
-                all_results.extend(res)
+                    res = self._to_coco_results(
+                        outputs,
+                        batch,
+                        image_ids,
+                        debug_accumulator=debug_stats,
+                        retrieval_features=retrieval_feats,
+                        retrieval_store=retrieval_samples,
+                    )
+                    all_results.extend(res)
 
-                if should_monitor_objectness:
-                    logits = outputs['class_logits'][-1] if isinstance(outputs['class_logits'], list) else outputs['class_logits']
-                    probs = torch.softmax(logits, dim=-1)
-                    fg_probs, bg_probs = probs[..., :-1], probs[..., -1]
-                    max_fg = fg_probs.max(dim=-1).values
-                    objectness_probs_all.append(torch.stack([max_fg, bg_probs], dim=-1).detach().cpu())
+                    if should_monitor_objectness:
+                        logits = outputs['class_logits'][-1] if isinstance(outputs['class_logits'], list) else outputs['class_logits']
+                        probs = torch.softmax(logits, dim=-1)
+                        fg_probs, bg_probs = probs[..., :-1], probs[..., -1]
+                        max_fg = fg_probs.max(dim=-1).values
+                        objectness_probs_all.append(torch.stack([max_fg, bg_probs], dim=-1).detach().cpu())
+        finally:
+            if ema_swapped:
+                self._restore_from_ema()
         kept_counts = debug_stats['kept_per_image']
         logger = logging.getLogger('training')
         if len(kept_counts) > 0:
@@ -960,8 +978,62 @@ class InstanceTrainer:
             f"area={debug_stats['filtered_area']}, nms={debug_stats['filtered_nms']}) "
             f"mean_conf={metrics.get('mean_conf', float('nan')):.3f}, mean_bg={metrics.get('avg_bg_prob', float('nan')):.3f}"
         )
+        self.model.train()
         if retrieval_metrics:
             metrics.update(retrieval_metrics)
         del all_results
         torch.cuda.empty_cache()
         return metrics
+
+    def _init_ema(self) -> None:
+        with torch.no_grad():
+            for name, param in self.model.named_parameters():
+                if param.requires_grad:
+                    self.ema_state[name] = param.detach().clone().to(self.device)
+
+    def _update_ema(self) -> None:
+        if not self.use_ema:
+            return
+        decay = self.ema_decay
+        one_minus_decay = 1.0 - decay
+        with torch.no_grad():
+            for name, param in self.model.named_parameters():
+                if not param.requires_grad:
+                    continue
+                current = param.detach()
+                ema_param = self.ema_state.get(name)
+                if ema_param is None:
+                    self.ema_state[name] = current.clone()
+                else:
+                    ema_param.mul_(decay).add_(current, alpha=one_minus_decay)
+
+    def _swap_to_ema(self) -> None:
+        if not self.use_ema:
+            return
+        self._ema_backup = {}
+        with torch.no_grad():
+            for name, param in self.model.named_parameters():
+                if not param.requires_grad:
+                    continue
+                ema_param = self.ema_state.get(name)
+                if ema_param is None:
+                    continue
+                self._ema_backup[name] = param.data.detach().clone()
+                param.data.copy_(ema_param)
+
+    def _restore_from_ema(self) -> None:
+        if not self.use_ema or self._ema_backup is None:
+            return
+        with torch.no_grad():
+            for name, param in self.model.named_parameters():
+                if not param.requires_grad:
+                    continue
+                backup = self._ema_backup.get(name)
+                if backup is not None:
+                    param.data.copy_(backup)
+        self._ema_backup = None
+
+    def load_ema_state(self, ema_state_dict: Dict[str, torch.Tensor]) -> None:
+        if not self.use_ema:
+            return
+        self.ema_state = {name: tensor.to(self.device) for name, tensor in ema_state_dict.items()}
