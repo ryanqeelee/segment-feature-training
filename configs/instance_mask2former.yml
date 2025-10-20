@@ -6,6 +6,10 @@ model:
     d_model: 768    # 对齐DINOv3隐藏维度
     num_layers: 10  # 进一步增加解码深度
     include_background: true
+  backbone:
+    finetune_last_n_blocks: 1  # 解冻最后1个Transformer Block
+    finetune_norm: true
+    finetune_patch_embed: false
 
 dataset:
   dataset_path: ./dataset/mvtec-d2s
