@@ -19,6 +19,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
 import cv2
+import random
 
 # Disable Albumentations online version check to avoid noisy warnings
 _os.environ.setdefault("ALBUMENTATIONS_DISABLE_VERSION_CHECK", "1")
@@ -60,6 +61,13 @@ class MVTecInstanceDataset(Dataset):
         self.idx_to_catid = {i: c['id'] for i, c in enumerate(cats)}
 
         self.transforms = self._build_transforms()
+        self.copy_paste_cfg = None
+        self.copy_paste_pool: List[Dict[str, Any]] = []
+        if self.is_training:
+            cp_cfg = self.augmentation.get('copy_paste')
+            if isinstance(cp_cfg, dict) and float(cp_cfg.get('prob', 0.0)) > 0.0:
+                self.copy_paste_cfg = cp_cfg
+                self.copy_paste_pool = self._build_copy_paste_pool(cp_cfg)
 
     def _build_transforms(self) -> A.Compose:
         H, W = self.image_size
@@ -175,11 +183,132 @@ class MVTecInstanceDataset(Dataset):
             labels.append(self.catid_to_idx.get(cat, 0))
         return masks, labels
 
+    def _build_copy_paste_pool(self, cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        pool: List[Dict[str, Any]] = []
+        pool_size = int(cfg.get('pool_size', 500))
+        min_area = int(cfg.get('min_area', 0))
+        if pool_size <= 0:
+            return pool
+
+        indices = np.random.permutation(len(self.image_ids))
+        for idx in indices:
+            image_id = self.image_ids[int(idx)]
+            img = self._load_image(image_id)
+            masks, labels = self._instances_from_anns(image_id, img.shape[:2])
+            for mask, label in zip(masks, labels):
+                if mask.sum() < min_area:
+                    continue
+                mask_uint8 = mask.astype(np.uint8)
+                x, y, w, h = cv2.boundingRect(mask_uint8)
+                if w <= 0 or h <= 0:
+                    continue
+                crop_img = img[y:y+h, x:x+w].copy()
+                crop_mask = mask_uint8[y:y+h, x:x+w].copy()
+                if crop_mask.sum() < min_area:
+                    continue
+                pool.append({'image': crop_img, 'mask': crop_mask, 'label': label})
+                if len(pool) >= pool_size:
+                    return pool
+        return pool
+
+    def _apply_copy_paste(
+        self,
+        img: np.ndarray,
+        masks: List[np.ndarray],
+        labels: List[int],
+    ) -> Tuple[np.ndarray, List[np.ndarray], List[int]]:
+        cfg = self.copy_paste_cfg or {}
+        if random.random() >= float(cfg.get('prob', 0.0)):
+            return img, masks, labels
+        if not self.copy_paste_pool:
+            return img, masks, labels
+
+        H, W = img.shape[:2]
+        max_paste = max(1, int(cfg.get('max_paste', 1)))
+        scale_range = cfg.get('scale_range', [0.8, 1.2])
+        if not isinstance(scale_range, (list, tuple)) or len(scale_range) != 2:
+            scale_range = [0.8, 1.2]
+        min_area = int(cfg.get('min_area', 0))
+        mix_categories = bool(cfg.get('mix_categories', True))
+
+        masks = list(masks)
+        labels = list(labels)
+        pasted = 0
+        attempts = 0
+        max_attempts = max_paste * 5
+
+        while pasted < max_paste and attempts < max_attempts:
+            donor = random.choice(self.copy_paste_pool)
+            attempts += 1
+
+            if not mix_categories and donor['label'] not in labels:
+                continue
+
+            d_img = donor['image']
+            d_mask = donor['mask']
+
+            scale = random.uniform(scale_range[0], scale_range[1])
+            new_w = max(1, int(d_img.shape[1] * scale))
+            new_h = max(1, int(d_img.shape[0] * scale))
+            pasted_img = cv2.resize(d_img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+            pasted_mask = cv2.resize(d_mask, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
+
+            if pasted_mask.sum() < min_area:
+                continue
+
+            if random.random() < 0.5:
+                pasted_img = cv2.flip(pasted_img, 1)
+                pasted_mask = cv2.flip(pasted_mask, 1)
+
+            if new_w >= W or new_h >= H:
+                continue
+
+            x0 = random.randint(0, W - new_w)
+            y0 = random.randint(0, H - new_h)
+
+            region = img[y0:y0+new_h, x0:x0+new_w]
+            mask_bool = pasted_mask.astype(bool)
+            if mask_bool.sum() < min_area:
+                continue
+
+            new_mask = np.zeros((H, W), dtype=np.uint8)
+            new_mask[y0:y0+new_h, x0:x0+new_w] = mask_bool.astype(np.uint8)
+
+            # Skip if new mask overlaps too much with existing ones
+            overlap_thresh = float(cfg.get('overlap_iou_threshold', 0.1))
+            if overlap_thresh > 0:
+                new_mask_bool = new_mask.astype(bool)
+                conflict = False
+                for existing in masks:
+                    existing_bool = np.asarray(existing).astype(bool)
+                    inter = np.logical_and(existing_bool, new_mask_bool).sum()
+                    if inter == 0:
+                        continue
+                    union = existing_bool.sum() + new_mask_bool.sum() - inter
+                    if union <= 0:
+                        continue
+                    if inter / union > overlap_thresh:
+                        conflict = True
+                        break
+                if conflict:
+                    continue
+
+            np.copyto(region, pasted_img, where=mask_bool[..., None])
+
+            masks.append(new_mask)
+            labels.append(donor['label'])
+            pasted += 1
+
+        return img, masks, labels
+
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         image_id = self.image_ids[idx]
         img = self._load_image(image_id)
         H, W = img.shape[:2]
         masks, labels = self._instances_from_anns(image_id, (H, W))
+
+        if self.copy_paste_cfg and self.copy_paste_pool and len(masks) > 0:
+            img, masks, labels = self._apply_copy_paste(img, masks, labels)
 
         # Albumentations supports list of masks under key 'masks'
         if self.transforms and len(masks) > 0:
