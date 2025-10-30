@@ -160,6 +160,7 @@ class InstanceSegModel(nn.Module):
 
         if loss_weights is None:
             loss_weights = {'loss_ce': 2.0, 'loss_mask': 5.0, 'loss_dice': 5.0}
+        eos_coef = float(loss_weights.get('eos_coef', 0.1))
         matcher = HungarianMatcher(
             cost_class=float(loss_weights.get('loss_ce', 2.0)),
             cost_mask=float(loss_weights.get('loss_mask', 5.0)),
@@ -174,10 +175,14 @@ class InstanceSegModel(nn.Module):
             num_classes=self.num_classes,
             matcher=matcher,
             weight_dict=weight_dict,
-            eos_coef=0.1,
+            eos_coef=eos_coef,
             include_background=getattr(self, 'include_background', True),
             aux_loss=True,
         )
+        if loss_weights.get('use_focal'):
+            setattr(criterion, 'use_focal_loss', True)
+            setattr(criterion, 'focal_alpha', float(loss_weights.get('focal_alpha', 0.25)))
+            setattr(criterion, 'focal_gamma', float(loss_weights.get('focal_gamma', 2.0)))
         return criterion
 
     def get_parameter_groups(self, base_lr: float = 1e-4) -> List[Dict]:

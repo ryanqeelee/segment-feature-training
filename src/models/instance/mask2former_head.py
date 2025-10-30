@@ -389,7 +389,26 @@ class Mask2FormerSetCriterion(nn.Module):
                 gathered = torch.cat([targets[i]['labels'][J] for i, (_, J) in enumerate(indices) if J.numel() > 0])
                 target_classes[src_idx] = gathered.to(src_logits.device)
 
-        loss_ce = F.cross_entropy(src_logits.transpose(1, 2), target_classes, weight=self.empty_weight.to(src_logits.device))
+        empty_weight = self.empty_weight.to(src_logits.device)
+        if getattr(self, 'use_focal_loss', False):
+            log_probs = F.log_softmax(src_logits, dim=-1)
+            probs = log_probs.exp()
+            gamma = float(getattr(self, 'focal_gamma', 2.0))
+            alpha = float(getattr(self, 'focal_alpha', 0.25))
+
+            log_pt = log_probs.gather(-1, target_classes.unsqueeze(-1)).squeeze(-1)
+            pt = probs.gather(-1, target_classes.unsqueeze(-1)).squeeze(-1)
+
+            focal_weight = (alpha * (1 - pt) ** gamma).detach()
+
+            if empty_weight is not None:
+                class_weight = empty_weight[target_classes]
+                focal_weight = focal_weight * class_weight
+
+            loss_ce = -(focal_weight * log_pt)
+            loss_ce = loss_ce.mean()
+        else:
+            loss_ce = F.cross_entropy(src_logits.transpose(1, 2), target_classes, weight=empty_weight)
         return {'loss_ce': loss_ce}
 
     def loss_masks(self, outputs: Dict[str, torch.Tensor], targets: List[Dict[str, torch.Tensor]], indices) -> Dict[str, torch.Tensor]:

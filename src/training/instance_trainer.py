@@ -267,6 +267,8 @@ class InstanceTrainer:
     def train_one_epoch(self, loader: DataLoader, epoch: int, total_epochs: Optional[int] = None) -> Dict[str, float]:
         self.model.train()
 
+        data_logger = logging.getLogger('training')
+
         if hasattr(self.model, 'head_type') and self.model.head_type == 'eomt':
             if self.auto_adjust_enabled and self.auto_state.get('mask_anneal_active'):
                 self._apply_auto_mask_annealing(epoch)
@@ -295,11 +297,68 @@ class InstanceTrainer:
             masks_list = batch['masks']  # list of [K_i,H,W] tensors
             labels_list = batch['labels']  # list of [K_i] tensors
 
+            if not torch.isfinite(images).all():
+                data_logger.warning(
+                    "NaN/Inf detected in input images at epoch %d step %d; skipping batch",
+                    epoch,
+                    steps,
+                )
+                continue
+
+            invalid_targets = False
+            for m, l in zip(masks_list, labels_list):
+                if isinstance(m, torch.Tensor) and not torch.isfinite(m.float()).all():
+                    invalid_targets = True
+                    break
+                if isinstance(l, torch.Tensor) and not torch.isfinite(l.float()).all():
+                    invalid_targets = True
+                    break
+            if invalid_targets:
+                data_logger.warning(
+                    "NaN/Inf detected in target masks or labels at epoch %d step %d; skipping batch",
+                    epoch,
+                    steps,
+                )
+                continue
+
             self.optimizer.zero_grad(set_to_none=True)
 
             with autocast(enabled=self.use_mixed_precision):
                 outputs = self.model(images)
 
+            outputs_valid = True
+            if isinstance(outputs, dict):
+                for key, value in outputs.items():
+                    tensors = []
+                    if isinstance(value, torch.Tensor):
+                        tensors.append(value)
+                    elif isinstance(value, (list, tuple)):
+                        tensors.extend([v for v in value if isinstance(v, torch.Tensor)])
+                    for tensor in tensors:
+                        if not torch.isfinite(tensor).all():
+                            data_logger.warning(
+                                "NaN/Inf detected in model outputs (%s) at epoch %d step %d; skipping batch",
+                                key,
+                                epoch,
+                                steps,
+                            )
+                            outputs_valid = False
+                            break
+                    if not outputs_valid:
+                        break
+            elif isinstance(outputs, torch.Tensor) and not torch.isfinite(outputs).all():
+                data_logger.warning(
+                    "NaN/Inf detected in model outputs at epoch %d step %d; skipping batch",
+                    epoch,
+                    steps,
+                )
+                outputs_valid = False
+
+            if not outputs_valid:
+                self.optimizer.zero_grad(set_to_none=True)
+                continue
+
+            with autocast(enabled=self.use_mixed_precision):
                 if self.use_eomt_loss:
                     targets = []
                     for i in range(len(masks_list)):

@@ -230,6 +230,9 @@ class MVTecInstanceDataset(Dataset):
             scale_range = [0.8, 1.2]
         min_area = int(cfg.get('min_area', 0))
         mix_categories = bool(cfg.get('mix_categories', True))
+        min_aspect_ratio = float(cfg.get('min_aspect_ratio', 0.2))
+        max_aspect_ratio = float(cfg.get('max_aspect_ratio', 5.0))
+        max_area_ratio = float(cfg.get('max_area_ratio', 1.0))
 
         masks = list(masks)
         labels = list(labels)
@@ -256,6 +259,10 @@ class MVTecInstanceDataset(Dataset):
             if pasted_mask.sum() < min_area:
                 continue
 
+            aspect = new_w / max(new_h, 1)
+            if aspect < min_aspect_ratio or aspect > max_aspect_ratio:
+                continue
+
             if random.random() < 0.5:
                 pasted_img = cv2.flip(pasted_img, 1)
                 pasted_mask = cv2.flip(pasted_mask, 1)
@@ -273,6 +280,10 @@ class MVTecInstanceDataset(Dataset):
 
             new_mask = np.zeros((H, W), dtype=np.uint8)
             new_mask[y0:y0+new_h, x0:x0+new_w] = mask_bool.astype(np.uint8)
+
+            if 0 < max_area_ratio < 1.0:
+                if new_mask.sum() > max_area_ratio * (H * W):
+                    continue
 
             # Skip if new mask overlaps too much with existing ones
             overlap_thresh = float(cfg.get('overlap_iou_threshold', 0.1))
