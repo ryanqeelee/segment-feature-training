@@ -39,30 +39,33 @@ dataset:
 
 training:
   epochs: 200
-  learning_rate: 0.0000001
+  learning_rate: 0.000001
   weight_decay: 0.01
   eval_every_epochs: 5
   save_every_epochs: 1
   keep_last_n_checkpoints: 10
   use_mixed_precision: true
-  gradient_clipping: 5.0
+  gradient_clipping: 3.0
   # Fixed: Add learning rate warmup
-  warmup_steps: 6000
+  warmup_steps: 3000
   lr_scheduler: "cosine_with_warm_restart"
   restart_period_epochs: 30
-  min_lr: 0.000005
-  use_ema: true
+  min_lr: 0.0000001
+  use_ema: false
   ema_decay: 0.999
+  backbone_lr_scale: 0.25
+  head_lr_scale: 2.0
+  reset_optimizer_on_resume: true
   loss_weights:
     loss_ce: 2.5
-    loss_mask: 5.2
-    loss_dice: 5.2
+    loss_mask: 5.8
+    loss_dice: 5.8
     eos_coef: 0.05
     use_focal: false
   inference:
-    objectness_threshold: 0.008
-    top_k_queries: 160
-    mask_binary_threshold: 0.4
+    objectness_threshold: 0.02
+    top_k_queries: 128
+    mask_binary_threshold: 0.45
     min_area_ratio: 0.0005
 
 logging:
