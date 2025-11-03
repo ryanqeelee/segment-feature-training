@@ -46,6 +46,20 @@ warnings.filterwarnings('ignore', category=FutureWarning)
 logger = logging.getLogger('training')
 
 
+def _set_backbone_trainable(model, trainable: bool) -> None:
+    module = getattr(model, 'module', model)
+    if hasattr(module, 'backbone'):
+        for param in module.backbone.parameters():
+            param.requires_grad = trainable
+
+
+def _set_optimizer_group_lr(optimizer, group_name: str, lr: float) -> None:
+    for group in optimizer.param_groups:
+        if group.get('name') == group_name:
+            group['lr'] = lr
+            group['initial_lr'] = lr
+
+
 def parse_arguments():
     """Parse command line arguments"""
     parser = argparse.ArgumentParser(
@@ -521,6 +535,19 @@ def run_training(args, config: Dict[str, Any]):
     # Create training controller
     trainer = create_training_controller(model, config, args)
 
+    # Progressive fine-tuning schedule (optional)
+    training_config = config.setdefault('training', {})
+    progressive_cfg = training_config.get('progressive_schedule', {}) if isinstance(training_config.get('progressive_schedule'), dict) else {}
+    head_only_epochs = int(progressive_cfg.get('head_only_epochs', 0))
+    backbone_unfrozen = False
+    base_lr = training_config.get('learning_rate', 1e-4)
+    backbone_scale = training_config.get('backbone_lr_scale', 0.1)
+    target_backbone_lr = float(progressive_cfg.get('backbone_lr', base_lr * backbone_scale if backbone_scale else base_lr * 0.1))
+    if head_only_epochs > 0:
+        _set_backbone_trainable(model, False)
+        _set_optimizer_group_lr(trainer.optimizer, 'backbone', 0.0)
+        logger.info(f"Backbone frozen for first {head_only_epochs} epochs (head-only adaptation)")
+
     # Print training summary
     if not args.distributed or args.rank == 0:
         print_training_summary(args, config, model, train_loader)
@@ -664,6 +691,13 @@ def run_training(args, config: Dict[str, Any]):
                     best_map = float('-inf')
 
             for epoch in range(start_epoch, epochs):
+                if head_only_epochs > 0 and not backbone_unfrozen:
+                    if epoch - start_epoch >= head_only_epochs:
+                        _set_backbone_trainable(model, True)
+                        _set_optimizer_group_lr(trainer.optimizer, 'backbone', target_backbone_lr)
+                        backbone_unfrozen = True
+                        logger.info(f"Backbone unfrozen at epoch {epoch+1}; lr set to {target_backbone_lr:.2e}")
+
                 train_metrics = trainer.train_one_epoch(train_loader, epoch, total_epochs=epochs)
                 history.setdefault('train_loss', []).append(train_metrics['loss'])
                 logger.info(f"Epoch {epoch+1}/{epochs} - Train Loss: {train_metrics['loss']:.4f}")

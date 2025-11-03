@@ -56,6 +56,9 @@ training:
   backbone_lr_scale: 0.25
   head_lr_scale: 2.0
   reset_optimizer_on_resume: true
+  progressive_schedule:
+    head_only_epochs: 10
+    backbone_lr: 0.0000005
   loss_weights:
     loss_ce: 2.5
     loss_mask: 5.8
